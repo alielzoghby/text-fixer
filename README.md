@@ -5,7 +5,7 @@
 
 ## مرة واحدة
 1. `py -m pip install -r requirements.txt`
-2. الزرار بيكلم السيرفر المرفوع `https://ai-text-iota.vercel.app/api/fix-text` (تغيّره من `config.json` → `api_url`؛ للتجربة المحلية: `http://localhost:3000/api/fix-text`).
+2. مفيش سيرفر مرفوع، فشغّل سيرفر [ai-text](https://github.com/alielzoghby/ai-text) على جهازك، وحط `config.json` → `api_url` على `http://localhost:3000/api/fix-text`.
 3. (بديل) عاوز Claude مباشرة من غير سيرفر: `"provider": "claude"` في `config.json` + `setx ANTHROPIC_API_KEY "sk-ant-..."`.
 
 ## التشغيل
