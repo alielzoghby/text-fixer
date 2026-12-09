@@ -4,6 +4,7 @@ translation drawn over a blurred copy of that box (like Google Lens / Circle to 
 import base64
 import io
 import json
+import math
 import queue
 import threading
 import tkinter as tk
@@ -234,6 +235,49 @@ def render_translation(crop, result, rtl, mode="lines"):
     return out
 
 
+# ------------------------------------------------------------------ rounded selection
+CORNER = 4  # px radius of the selection's corners: just softened
+
+
+def _radius(box):
+    x0, y0, x1, y1 = box
+    return max(0, min(CORNER, (x1 - x0) / 2, (y1 - y0) / 2))
+
+
+def rounded_path(box, step=6):
+    """Points around a rounded rectangle, clockwise from the top-left corner's end."""
+    x0, y0, x1, y1 = box
+    r = _radius(box)
+    pts = []
+
+    def edge(ax, ay, bx, by):
+        n = max(1, int(math.hypot(bx - ax, by - ay) / step))
+        pts.extend((ax + (bx - ax) * k / n, ay + (by - ay) * k / n) for k in range(n))
+
+    def arc(cx, cy, a0):
+        n = max(3, int(r * math.pi / 2 / 3))  # ~3 px per segment keeps corners smooth
+        pts.extend((cx + r * math.cos(math.radians(a0 + 90 * k / n)),
+                    cy + r * math.sin(math.radians(a0 + 90 * k / n))) for k in range(n))
+
+    edge(x0 + r, y0, x1 - r, y0)
+    arc(x1 - r, y0 + r, -90)
+    edge(x1, y0 + r, x1, y1 - r)
+    arc(x1 - r, y1 - r, 0)
+    edge(x1 - r, y1, x0 + r, y1)
+    arc(x0 + r, y1 - r, 90)
+    edge(x0, y1 - r, x0, y0 + r)
+    arc(x0 + r, y0 + r, 180)
+    pts.append(pts[0])
+    return pts
+
+
+def rounded_onto(top, bottom, box):
+    """`top` with rounded corners, the corners showing `bottom` (the dimmed screen)."""
+    mask = Image.new("L", top.size, 0)
+    ImageDraw.Draw(mask).rounded_rectangle([0, 0, top.width - 1, top.height - 1], radius=_radius(box), fill=255)
+    return Image.composite(top.convert("RGB"), bottom.convert("RGB"), mask)
+
+
 # ------------------------------------------------------------------ API
 def encode_image(img):
     img = img.convert("RGB")
@@ -300,7 +344,8 @@ class ScreenTranslator:
         win.geometry(f"{w}x{h}+{virtual_left}+{virtual_top}")
         self.canvas = tk.Canvas(win, width=w, height=h, highlightthickness=0, cursor="crosshair", bg="black")
         self.canvas.pack(fill="both", expand=True)
-        self.dark_photo = ImageTk.PhotoImage(ImageEnhance.Brightness(self.shot).enhance(0.45))
+        self.dark = ImageEnhance.Brightness(self.shot).enhance(0.45)
+        self.dark_photo = ImageTk.PhotoImage(self.dark)
         self.canvas.create_image(0, 0, image=self.dark_photo, anchor="nw")
         self.hint = self.canvas.create_text(
             w // 2, 40, fill="white", font=("Segoe UI", 14, "bold"),
@@ -340,9 +385,10 @@ class ScreenTranslator:
         box = (min(x0, event.x), min(y0, event.y), max(x0, event.x), max(y0, event.y))
         self.canvas.delete("sel")
         if box[2] - box[0] > 2 and box[3] - box[1] > 2:
-            self.sel_photo = ImageTk.PhotoImage(self.shot.crop(box))
+            self.sel_photo = ImageTk.PhotoImage(rounded_onto(self.shot.crop(box), self.dark.crop(box), box))
             self.canvas.create_image(box[0], box[1], image=self.sel_photo, anchor="nw", tags="sel")
-        self.canvas.create_rectangle(*box, outline="#8b8fff", width=2, tags="sel")
+        self.canvas.create_line(*[c for p in rounded_path(box) for c in p], fill="#8b8fff", width=2,
+                                tags=("sel", "selrect"))
 
     def on_release(self, event):
         if self.result is not None or self.sel_busy() or not hasattr(self, "start"):
@@ -356,7 +402,7 @@ class ScreenTranslator:
         self.busy = True
         self.crop = self.shot.crop(box)
         self.canvas.itemconfigure(self.hint, text="Translating…")
-        self.canvas.configure(cursor="watch")
+        self.start_glow(box)
         threading.Thread(target=self._work, daemon=True).start()
         self.win.after(100, self._check_result)
 
@@ -377,7 +423,7 @@ class ScreenTranslator:
             self.win.after(100, self._check_result)
             return
         self.busy = False
-        self.canvas.configure(cursor="arrow")
+        self.stop_glow()
         if status == "error":
             self.notify(payload[:250])
             self.close()
@@ -386,13 +432,59 @@ class ScreenTranslator:
         self.mode = "lines" if payload.get("blocks") else "paragraph"
         self.show_result()
 
+    # -- loading: a gradient running around the selection's border
+    GLOW_COLORS = ["#5b5fc7", "#8b5cf6", "#ec4899", "#f59e0b", "#22d3ee", "#5b5fc7"]
+    GLOW_STEP = 6     # px per border segment
+    GLOW_SPEED = 0.012  # fraction of the loop per frame
+
+    @classmethod
+    def _glow_palette(cls, n=240):
+        def rgb(h):
+            return tuple(int(h[i:i + 2], 16) for i in (1, 3, 5))
+        stops = [rgb(c) for c in cls.GLOW_COLORS]
+        out = []
+        for k in range(n):
+            t = k / n * (len(stops) - 1)
+            i, f = int(t), t - int(t)
+            a, b = stops[i], stops[min(i + 1, len(stops) - 1)]
+            out.append("#%02x%02x%02x" % tuple(int(a[j] + (b[j] - a[j]) * f) for j in range(3)))
+        return out
+
+    def start_glow(self, box):
+        self.canvas.delete("selrect")
+        pts = rounded_path(box, self.GLOW_STEP)
+        self.glow_palette = self._glow_palette()
+        self.glow_items = [self.canvas.create_line(ax, ay, bx, by, width=3, capstyle="round", tags="glow")
+                           for (ax, ay), (bx, by) in zip(pts, pts[1:])]
+        self.glow_phase = 0.0
+        self._animate_glow()
+
+    def _animate_glow(self):
+        if not self.win or not getattr(self, "glow_items", None):
+            return
+        palette, n = self.glow_palette, len(self.glow_items)
+        for i, line in enumerate(self.glow_items):
+            k = int(((i / n) - self.glow_phase) % 1.0 * len(palette))
+            self.canvas.itemconfigure(line, fill=palette[k])
+        self.glow_phase = (self.glow_phase + self.GLOW_SPEED) % 1.0
+        self.glow_job = self.win.after(30, self._animate_glow)
+
+    def stop_glow(self):
+        if getattr(self, "glow_job", None) and self.win:
+            self.win.after_cancel(self.glow_job)
+        self.glow_job = None
+        self.glow_items = []
+        if self.win:
+            self.canvas.delete("glow")
+
     def show_result(self):
         x0, y0, x1, y1 = self.sel
         img = render_translation(self.crop, self.result, self.rtl, self.mode)
-        self.result_photo = ImageTk.PhotoImage(img)
+        self.result_photo = ImageTk.PhotoImage(rounded_onto(img, self.dark.crop(self.sel), self.sel))
         self.canvas.delete("sel", "toolbar")
         self.canvas.create_image(x0, y0, image=self.result_photo, anchor="nw", tags="sel")
-        self.canvas.create_rectangle(x0, y0, x1, y1, outline="#8b8fff", width=2, tags="sel")
+        self.canvas.create_line(*[c for p in rounded_path(self.sel) for c in p], fill="#8b8fff", width=2,
+                                tags="sel")
         self.canvas.itemconfigure(self.hint, text="Ctrl+C copy  ·  Tab lines/paragraph  ·  Esc or click outside to close")
 
         bar = tk.Frame(self.canvas, bg="#2b2b3a")
