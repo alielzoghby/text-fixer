@@ -1,6 +1,6 @@
 {
   "provider": "api",
-  "api_url": "https://ai-text-iota.vercel.app/api/fix-text",
+  "api_url": "http://localhost:3000/api/fix-text",
   "tone": "friendly",
   "model": "claude-opus-5-5",
   "effort": "low",
