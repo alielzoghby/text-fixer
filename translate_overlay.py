@@ -116,9 +116,66 @@ def _foreground(img, box, bg):
     return fg
 
 
+INK = 140  # colour distance from the background that counts as text
+
+
+def _ink_runs(src, bg, x0, x1, y0, y1):
+    """Vertical runs of rows [start, end) that contain text pixels between x0 and x1."""
+    px = src.load()
+    rows = []
+    for y in range(y0, y1):
+        rows.append(any(_dist(px[x, y], bg) > INK for x in range(x0, x1, 2)))
+    runs, start = [], None
+    for i, ink in enumerate(rows + [False]):
+        if ink and start is None:
+            start = i
+        elif not ink and start is not None:
+            runs.append([y0 + start, y0 + i])
+            start = None
+    # Join runs split by a 1-2 px gap (dots, accents): they're the same text line.
+    merged = []
+    for r in runs:
+        if merged and r[0] - merged[-1][1] <= 2:
+            merged[-1][1] = r[1]
+        else:
+            merged.append(r)
+    return merged
+
+
+def _locate(src, seed, window):
+    """Gemini's boxes are only roughly placed. Starting from one, find where the text
+    really is: the rows and columns near it whose pixels stand out from the background.
+    Returns (box, line_count, glyph_height) or None."""
+    w, h = src.size
+    sx0, sy0, sx1, sy1 = seed
+    wx0, wy0, wx1, wy1 = window
+    bg = _background(src, seed)
+    runs = _ink_runs(src, bg, max(wx0, sx0), min(wx1, sx1), wy0, wy1)
+    if not runs:
+        return None
+    centre = (sy0 + sy1) / 2
+    overlapping = [i for i, r in enumerate(runs) if r[1] > sy0 and r[0] < sy1]
+    if overlapping:
+        lo, hi = overlapping[0], overlapping[-1]
+    else:
+        lo = hi = min(range(len(runs)), key=lambda i: abs((runs[i][0] + runs[i][1]) / 2 - centre))
+    glyph = sorted(r[1] - r[0] for r in runs[lo:hi + 1])[(hi - lo) // 2]
+    gap_max = max(3, glyph * 0.9)  # line spacing inside a paragraph; bigger gaps = next block
+    while lo > 0 and runs[lo][0] - runs[lo - 1][1] <= gap_max:
+        lo -= 1
+    while hi < len(runs) - 1 and runs[hi + 1][0] - runs[hi][1] <= gap_max:
+        hi += 1
+    y0, y1 = runs[lo][0], runs[hi][1]
+    px = src.load()
+    cols = [x for x in range(wx0, wx1) if any(_dist(px[x, y], bg) > INK for y in range(y0, y1, 2))]
+    if not cols:
+        return None
+    return [cols[0], y0, cols[-1] + 1, y1], hi - lo + 1, glyph
+
+
 def render_translation(crop, result, rtl, mode="lines"):
     """The selection as it looks on screen, with each text block painted over in its own
-    background colour and the translation written in the original text colour."""
+    background colour and the translation written in the original text colour and size."""
     w, h = crop.size
     src = crop.convert("RGB")
     blocks = result.get("blocks") or []
@@ -127,19 +184,42 @@ def render_translation(crop, result, rtl, mode="lines"):
     if mode == "lines" and blocks:
         out = src.copy()
         draw = ImageDraw.Draw(out)
+        seeds = []
         for b in blocks:
             ymin, xmin, ymax, xmax = b["box_2d"]
-            x0, y0, x1, y1 = xmin * w / 1000, ymin * h / 1000, xmax * w / 1000, ymax * h / 1000
-            lines = max(1, int(b.get("line_count") or 1))
-            line_h = (y1 - y0) / lines
-            # Detected boxes run a little tighter than the glyphs.
-            gy, gx = line_h * 0.45, max(4, line_h * 0.35)
-            box = [int(max(0, x0 - gx)), int(max(0, y0 - gy)), int(min(w, x1 + gx)), int(min(h, y1 + gy))]
+            seeds.append([int(xmin * w / 1000), int(ymin * h / 1000), int(xmax * w / 1000), int(ymax * h / 1000)])
+        order = sorted(range(len(blocks)), key=lambda i: seeds[i][1])
+        for rank, i in enumerate(order):
+            seed, b = seeds[i], blocks[i]
+            # Search between the neighbouring blocks, and a little wider than the seed.
+            top = seeds[order[rank - 1]][3] if rank > 0 else 0
+            bottom = seeds[order[rank + 1]][1] if rank + 1 < len(order) else h
+            margin = int(w * 0.08)
+            window = [max(0, seed[0] - margin), max(0, min(top, seed[1])),
+                      min(w, seed[2] + margin), min(h, max(bottom, seed[3]))]
+            found = _locate(src, seed, window)
+            if found:
+                box, lines, glyph = found
+            else:
+                box, lines = seed, max(1, int(b.get("line_count") or 1))
+                glyph = (seed[3] - seed[1]) / lines * 0.75
             bg = _background(src, box)
-            fg = _foreground(src, [x0, y0, x1, y1], bg)
-            draw.rectangle(box, fill=bg)
-            _draw_text(draw, b["translation"], [box[0] + 2, box[1], box[2] - 2, box[3]], rtl,
-                       max_size=line_h * 0.78, color=fg)
+            fg = _foreground(src, box, bg)
+            pad = max(2, int(glyph * 0.35))
+            cover = [max(0, box[0] - pad), max(0, box[1] - pad), min(w, box[2] + pad), min(h, box[3] + pad)]
+            # The translation may need more lines than the original: let it use the free space below.
+            room = [cover[0], cover[1], cover[2], max(cover[3], min(h, window[3]) - pad)]
+            size = max(10, int(glyph * 1.05))
+            font, text_lines, line_h = _fit(b["translation"], room[2] - room[0] - 4, room[3] - room[1], rtl, size)
+            used = cover[1] + len(text_lines) * line_h
+            draw.rectangle([cover[0], cover[1], cover[2], max(cover[3], min(h, used))], fill=bg)
+            y = cover[1] + max(0, (cover[3] - cover[1] - len(text_lines) * line_h) // 2)
+            for line in text_lines:
+                visual = _visual(line, rtl)
+                lw = font.getlength(visual)
+                x = cover[2] - 2 - lw if rtl else cover[0] + 2
+                draw.text((x, y), visual, font=font, fill=fg)
+                y += line_h
         return out
 
     bg = _background(src, [3, 3, w - 3, h - 3])
