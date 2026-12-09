@@ -1,0 +1,5 @@
+__pycache__/
+*.pyc
+# Machine-specific shortcut (points at this PC's Python); recreate with: py make_shortcuts.py
+*.lnk
+.env

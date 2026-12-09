@@ -1,0 +1,7 @@
+﻿anthropic>=2.18
+uiautomation>=2.0.29
+pystray>=0.19
+pillow>=10
+arabic-reshaper>=3
+python-bidi>=0.4
+

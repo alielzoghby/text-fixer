@@ -1,0 +1,10 @@
+{
+  "provider": "api",
+  "api_url": "https://ai-text-iota.vercel.app/api/fix-text",
+  "tone": "friendly",
+  "model": "claude-opus-5-5",
+  "effort": "low",
+  "button_size": 30,
+  "poll_ms": 300,
+  "enabled": true
+}
