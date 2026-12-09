@@ -61,49 +61,97 @@ def _fit(text, width, height, rtl, max_size, min_size=10):
         size -= 1
 
 
-def _draw_text(draw, text, box, rtl, max_size, backdrop=False):
+def _draw_text(draw, text, box, rtl, max_size, color=(20, 20, 30), valign="top"):
     x0, y0, x1, y1 = box
     width, height = max(1, x1 - x0), max(1, y1 - y0)
     font, lines, line_h = _fit(text, width, height, rtl, max_size)
-    y = y0 + max(0, (height - len(lines) * line_h) // 2)
-    if backdrop:  # a white label hugging the text, anchored to the reading side
-        text_w = max(font.getlength(_visual(l, rtl)) for l in lines)
-        pad = max(3, line_h // 6)
-        bx0, bx1 = (x1 - text_w, x1) if rtl else (x0, x0 + text_w)
-        draw.rounded_rectangle([bx0 - pad, y - pad // 2, bx1 + pad, y + len(lines) * line_h + pad // 2],
-                               radius=pad, fill=(255, 255, 255, 235))
+    y = y0 if valign == "top" else y0 + max(0, (height - len(lines) * line_h) // 2)
     for line in lines:
         visual = _visual(line, rtl)
         w = font.getlength(visual)
         x = x1 - w if rtl else x0
-        draw.text((x, y), visual, font=font, fill=(20, 20, 30, 255))
+        draw.text((x, y), visual, font=font, fill=color)
         y += line_h
 
 
-def render_translation(crop, result, rtl, mode="lines"):
-    """Blurred, lightened copy of the selection with the translation drawn on it."""
-    w, h = crop.size
-    base = crop.convert("RGB").filter(ImageFilter.GaussianBlur(max(4, min(w, h) / 40)))
-    base = Image.blend(base, Image.new("RGB", base.size, (255, 255, 255)), 0.72).convert("RGBA")
-    draw = ImageDraw.Draw(base)
+# ------------------------------------------------------------------ colours
+def _pixels(img, box, step=2):
+    x0, y0, x1, y1 = (max(0, int(v)) for v in box)
+    x1, y1 = min(img.width, x1), min(img.height, y1)
+    px = img.load()
+    return [px[x, y] for y in range(y0, y1, step) for x in range(x0, x1, step)]
 
+
+def _median(colors):
+    if not colors:
+        return (255, 255, 255)
+    return tuple(sorted(c[i] for c in colors)[len(colors) // 2] for i in range(3))
+
+
+def _dist(a, b):
+    return abs(a[0] - b[0]) + abs(a[1] - b[1]) + abs(a[2] - b[2])
+
+
+def _background(img, box):
+    """Most common colour in a thin ring just outside the box: what the text sits on."""
+    x0, y0, x1, y1 = box
+    ring = []
+    for edge in ((x0 - 3, y0 - 3, x1 + 3, y0), (x0 - 3, y1, x1 + 3, y1 + 3),
+                 (x0 - 3, y0, x0, y1), (x1, y0, x1 + 3, y1)):
+        ring += _pixels(img, edge, step=1)
+    ring = ring or _pixels(img, box)
+    buckets = {}
+    for c in ring:
+        buckets.setdefault((c[0] // 8, c[1] // 8, c[2] // 8), []).append(c)
+    return _median(max(buckets.values(), key=len))
+
+
+def _foreground(img, box, bg):
+    """Text colour: the pixels inside the box that differ most from the background."""
+    inside = _pixels(img, box)
+    far = sorted(inside, key=lambda c: _dist(c, bg), reverse=True)[: max(1, len(inside) // 12)]
+    fg = _median(far)
+    if _dist(fg, bg) < 120:  # too close to read: fall back to black or white
+        fg = (20, 20, 20) if sum(bg) > 382 else (240, 240, 240)
+    return fg
+
+
+def render_translation(crop, result, rtl, mode="lines"):
+    """The selection as it looks on screen, with each text block painted over in its own
+    background colour and the translation written in the original text colour."""
+    w, h = crop.size
+    src = crop.convert("RGB")
     blocks = result.get("blocks") or []
     full = result.get("full_translation") or "\n".join(b["translation"] for b in blocks)
 
     if mode == "lines" and blocks:
+        out = src.copy()
+        draw = ImageDraw.Draw(out)
         for b in blocks:
             ymin, xmin, ymax, xmax = b["box_2d"]
             x0, y0, x1, y1 = xmin * w / 1000, ymin * h / 1000, xmax * w / 1000, ymax * h / 1000
-            # Detected boxes run tighter than the glyphs: give each line ~35% more height.
-            grow = (y1 - y0) * 0.35
-            box = [int(x0), int(max(0, y0 - grow)), int(x1), int(min(h, y1 + grow))]
-            _draw_text(draw, b["translation"], box, rtl, max_size=(box[3] - box[1]) * 0.72, backdrop=True)
-    elif full:
-        pad = max(8, min(w, h) // 20)
-        _draw_text(draw, full, [pad, pad, w - pad, h - pad], rtl, max_size=min(36, h / 3))
-    else:
-        _draw_text(draw, "No text found", [8, 8, w - 8, h - 8], False, max_size=min(28, h / 3))
-    return base.convert("RGB")
+            lines = max(1, int(b.get("line_count") or 1))
+            line_h = (y1 - y0) / lines
+            # Detected boxes run a little tighter than the glyphs.
+            gy, gx = line_h * 0.45, max(4, line_h * 0.35)
+            box = [int(max(0, x0 - gx)), int(max(0, y0 - gy)), int(min(w, x1 + gx)), int(min(h, y1 + gy))]
+            bg = _background(src, box)
+            fg = _foreground(src, [x0, y0, x1, y1], bg)
+            draw.rectangle(box, fill=bg)
+            _draw_text(draw, b["translation"], [box[0] + 2, box[1], box[2] - 2, box[3]], rtl,
+                       max_size=line_h * 0.78, color=fg)
+        return out
+
+    bg = _background(src, [3, 3, w - 3, h - 3])
+    fg = _foreground(src, [0, 0, w, h], bg)
+    out = src.filter(ImageFilter.GaussianBlur(max(4, min(w, h) / 40)))
+    out = Image.blend(out, Image.new("RGB", out.size, bg), 0.85)
+    draw = ImageDraw.Draw(out)
+    pad = max(8, min(w, h) // 20)
+    text = full or "No text found"
+    _draw_text(draw, text, [pad, pad, w - pad, h - pad], rtl and bool(full),
+               max_size=min(28, h / 3), color=fg, valign="middle")
+    return out
 
 
 # ------------------------------------------------------------------ API
