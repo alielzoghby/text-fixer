@@ -212,21 +212,8 @@ def _row_backgrounds(src, x0, x1, reach=20):
     return out
 
 
-def _sequential(src, blocks, seeds):
-    """Find every line of text in the picture, top to bottom, and hand them out to the
-    blocks in reading order, `line_count` lines each. Gemini gets the order and line counts
-    right far more often than its coordinates. Returns None when the picture doesn't fit
-    this (side-by-side columns, or a different number of lines than Gemini reported)."""
-    for a in range(len(seeds)):
-        for b in range(a + 1, len(seeds)):
-            sa, sb = seeds[a], seeds[b]
-            overlap = min(sa[3], sb[3]) - max(sa[1], sb[1])
-            if overlap > 0.5 * min(sa[3] - sa[1], sb[3] - sb[1]) and (sa[2] <= sb[0] or sb[2] <= sa[0]):
-                return None  # two blocks side by side
-    counts = [max(1, int(b.get("line_count") or 1)) for b in blocks]
-    x0 = max(0, min(sd[0] for sd in seeds) - 4)
-    x1 = src.width  # Gemini's boxes stop short on the right too: search to the edge
-    row_bg = _row_backgrounds(src, x0, x1)
+def _text_rows(src, x0, x1, row_bg):
+    """Runs of rows [start, end) holding text, top to bottom."""
     px = src.load()
     ink_rows = [any(_dist(px[x, y], row_bg[y]) > INK for x in range(x0, x1, 2)) for y in range(src.height)]
     runs, start = [], None
@@ -239,32 +226,156 @@ def _sequential(src, blocks, seeds):
             else:
                 runs.append([start, y])
             start = None
-    runs = [r for r in runs if r[1] - r[0] >= 3]
-    if len(runs) != sum(counts):
-        return None
+    return [r for r in runs if r[1] - r[0] >= 3]
 
-    found, k = [], 0
-    for b, n in zip(blocks, counts):
-        mine, k = runs[k:k + n], k + n
-        y0, y1 = mine[0][0], mine[-1][1]
-        cols = [x for x in range(x0, x1)
-                if any(_dist(px[x, y], row_bg[y]) > INK for y in range(y0, y1))]
-        if not cols:
-            return None
-        # Keep the text: start at the first ink near the block and stop at a gap wider than
-        # a couple of characters (a panel edge or an icon further right is not the text).
-        glyph = max(r[1] - r[0] for r in mine)
-        seed = seeds[len(found)]
-        start = min(range(len(cols)), key=lambda i: max(0, seed[0] - cols[i], cols[i] - seed[2]))
-        left = right = start
-        while left > 0 and cols[left] - cols[left - 1] <= 1.2 * glyph:
-            left -= 1
-        while right < len(cols) - 1 and cols[right + 1] - cols[right] <= 1.2 * glyph:
-            right += 1
-        box = [cols[left], y0, cols[right] + 1, y1]
+
+def _fit_drift(seeds, centres, pitch):
+    """Gemini's y coordinates are off by a scale and an offset: find the (a, b) that best
+    maps seed centres onto real line centres (y_real = a * y_gemini + b). Candidates come
+    from pinning a top seed and a bottom seed to some pair of real lines."""
+    import bisect
+    seed_c = [(sd[1] + sd[3]) / 2 for sd in seeds]
+    cap = 2 * pitch
+
+    def cost(a, b):
+        total = 0.0
+        for sc in seed_c:
+            y = a * sc + b
+            k = bisect.bisect_left(centres, y)
+            total += min(min(abs(y - centres[m]) for m in (k - 1, k) if 0 <= m < len(centres)), cap)
+        return total
+
+    best, best_cost = (1.0, 0.0), cost(1.0, 0.0)
+    tops = sorted(set(range(min(2, len(seed_c)))))
+    bottoms = sorted(set(range(max(0, len(seed_c) - 2), len(seed_c))))
+    for i1 in tops:
+        for i2 in bottoms:
+            span = seed_c[i2] - seed_c[i1]
+            for j1, r1 in enumerate(centres):
+                if span < pitch:  # one block only: shift, no scale
+                    cands = [(1.0, r1 - seed_c[i1])]
+                else:
+                    cands = [((r2 - r1) / span, r1 - (r2 - r1) / span * seed_c[i1])
+                             for r2 in centres[j1 + 1:] if 0.75 <= (r2 - r1) / span <= 1.3]
+                for a, b in cands:
+                    c = cost(a, b)
+                    if c < best_cost - 1e-9:
+                        best, best_cost = (a, b), c
+    return best
+
+
+def _align(runs, intervals, counts, pitch):
+    """Give every text row to a block, in order, so rows sit inside (or next to) their
+    block's corrected position and each block gets about `line_count` rows. A row may stay
+    unassigned only when it's far from every block (an icon row, a different message)."""
+    R, B = len(runs), len(intervals)
+    INF = float("inf")
+
+    def dist(j, i):
+        c = (runs[j][0] + runs[j][1]) / 2
+        lo, hi = intervals[i]
+        return max(0, lo - c, c - hi) / pitch
+
+    SKIP_ROW, EMPTY_BLOCK, COUNT_OFF = 2.5, 1.0, 0.6
+    K = max(counts) + 4
+    empty = [0.0]  # empty[n] = cost of leaving blocks 0..n-1 without rows
+    for c in counts:
+        empty.append(empty[-1] + EMPTY_BLOCK * c)
+    # state: (block i, rows k given to it so far) -> (cost, back-pointer)
+    prev = {(-1, 0): (0.0, None)}
+    history = []
+    for j in range(R):
+        cur = {}
+        for (i, k), (cost, _) in prev.items():
+            # leave row j unassigned
+            key = (i, k)
+            c = cost + SKIP_ROW
+            if c < cur.get(key, (INF,))[0]:
+                cur[key] = (c, (i, k, "skip"))
+            # same block, one more row
+            if i >= 0 and k < K:
+                c = cost + dist(j, i) + (COUNT_OFF if k + 1 > counts[i] else 0)
+                if c < cur.get((i, k + 1), (INF,))[0]:
+                    cur[(i, k + 1)] = (c, (i, k, "same"))
+            # move on to a later block (blocks in between get no rows)
+            done = 0.0 if i < 0 else COUNT_OFF * max(0, counts[i] - k)
+            for n in range(i + 1, B):
+                c = cost + done + (empty[n] - empty[i + 1]) + dist(j, n)
+                if c < cur.get((n, 1), (INF,))[0]:
+                    cur[(n, 1)] = (c, (i, k, "next"))
+        history.append(cur)
+        prev = cur
+
+    def closing(i, k):
+        tail = 0.0 if i < 0 else COUNT_OFF * max(0, counts[i] - k)
+        return tail + (empty[B] - empty[i + 1])
+
+    (i, k), _ = min(prev.items(), key=lambda kv: kv[1][0] + closing(*kv[0]))
+    owner = [None] * R
+    for j in range(R - 1, -1, -1):
+        cost, (pi, pk, how) = history[j][(i, k)]
+        if how != "skip":
+            owner[j] = i
+        i, k = pi, pk
+    return owner
+
+
+def _sequential(src, blocks, seeds):
+    """Find every line of text in the picture and give each one to a block: Gemini's
+    coordinates are corrected for drift first, then rows are matched to blocks in order.
+    Returns None for side-by-side columns or when no text rows are found."""
+    for a in range(len(seeds)):
+        for b in range(a + 1, len(seeds)):
+            sa, sb = seeds[a], seeds[b]
+            overlap = min(sa[3], sb[3]) - max(sa[1], sb[1])
+            if overlap > 0.5 * min(sa[3] - sa[1], sb[3] - sb[1]) and (sa[2] <= sb[0] or sb[2] <= sa[0]):
+                return None  # two blocks side by side
+    order = sorted(range(len(blocks)), key=lambda i: (seeds[i][1] + seeds[i][3]) / 2)
+    blocks = [blocks[i] for i in order]
+    seeds = [seeds[i] for i in order]
+    counts = [max(1, int(b.get("line_count") or 1)) for b in blocks]
+
+    x0 = max(0, min(sd[0] for sd in seeds) - 4)
+    x1 = src.width  # Gemini's boxes stop short on the right too: search to the edge
+    row_bg = _row_backgrounds(src, x0, x1)
+    runs = _text_rows(src, x0, x1, row_bg)
+    if not runs:
+        return None
+    centres = [(r[0] + r[1]) / 2 for r in runs]
+    gaps = sorted(b - a for a, b in zip(centres, centres[1:])) or [runs[0][1] - runs[0][0] + 4]
+    pitch = max(4.0, gaps[len(gaps) // 2])
+
+    a_, b_ = _fit_drift(seeds, centres, pitch)
+    intervals = [(a_ * sd[1] + b_, a_ * sd[3] + b_) for sd in seeds]
+    owner = _align(runs, intervals, counts, pitch)
+
+    px = src.load()
+    found = []
+    for i, (blk, seed) in enumerate(zip(blocks, seeds)):
+        mine = [runs[j] for j in range(len(runs)) if owner[j] == i]
+        if not mine:
+            lo, hi = intervals[i]
+            box = [seed[0], int(max(0, lo)), seed[2], int(min(src.height, hi))]
+            glyph = max(8, (box[3] - box[1]) / counts[i] * 0.75)
+        else:
+            y0, y1 = mine[0][0], mine[-1][1]
+            glyph = max(r[1] - r[0] for r in mine)
+            cols = [x for x in range(x0, x1)
+                    if any(_dist(px[x, y], row_bg[y]) > INK for y in range(y0, y1))]
+            if not cols:
+                continue
+            # Keep the text: start at the ink nearest the block and stop at a gap wider than
+            # about a character (a panel edge or an icon further right is not the text).
+            start = min(range(len(cols)), key=lambda q: max(0, seed[0] - cols[q], cols[q] - seed[2]))
+            left = right = start
+            while left > 0 and cols[left] - cols[left - 1] <= 1.2 * glyph:
+                left -= 1
+            while right < len(cols) - 1 and cols[right + 1] - cols[right] <= 1.2 * glyph:
+                right += 1
+            box = [cols[left], y0, cols[right] + 1, y1]
         bg = _background(src, box)
         found.append({"box": box, "glyph": glyph, "bg": bg,
-                      "fg": _foreground(src, box, bg), "text": b["translation"]})
+                      "fg": _foreground(src, box, bg), "text": blk["translation"]})
     return found
 
 
