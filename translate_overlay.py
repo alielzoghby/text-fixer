@@ -3,16 +3,14 @@ translation drawn over a blurred copy of that box (like Google Lens / Circle to 
 """
 import base64
 import io
-import json
 import math
 import queue
 import threading
 import tkinter as tk
-import urllib.error
-import urllib.request
 
 import arabic_reshaper
 from bidi.algorithm import get_display
+from api_client import post_json
 from PIL import Image, ImageDraw, ImageEnhance, ImageFilter, ImageFont, ImageGrab, ImageTk
 
 FONT_REGULAR = r"C:\Windows\Fonts\segoeui.ttf"
@@ -540,19 +538,7 @@ def encode_image(img):
 
 def call_translate_api(url, img, target_language):
     image_b64, mime = encode_image(img)
-    body = json.dumps({"image": image_b64, "mimeType": mime, "targetLanguage": target_language}).encode()
-    req = urllib.request.Request(url, data=body, method="POST", headers={"Content-Type": "application/json"})
-    try:
-        with urllib.request.urlopen(req, timeout=60) as resp:
-            return json.loads(resp.read().decode("utf-8"))
-    except urllib.error.HTTPError as exc:
-        try:
-            detail = json.loads(exc.read().decode("utf-8", "replace")).get("message", "")
-        except ValueError:
-            detail = ""
-        raise RuntimeError(f"Translate API {exc.code}: {detail}".strip()) from exc
-    except urllib.error.URLError as exc:
-        raise RuntimeError(f"Can't reach the translate API ({exc.reason})") from exc
+    return post_json(url, {"image": image_b64, "mimeType": mime, "targetLanguage": target_language})
 
 
 # ------------------------------------------------------------------ overlay
