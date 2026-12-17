@@ -78,6 +78,11 @@ CONFIG = {
     # gemini-3.8-flash allows ~20 a day on the free tier). None = same as text_model.
     "explain_model": "gemini-3.8-flash",
     "explain_hotkey": "ctrl+alt+e",
+    # Select a message you received -> a reply draft (in your tone) / a short summary, in a popup.
+    "reply_hotkey": "ctrl+alt+r",
+    "summary_hotkey": "ctrl+alt+s",
+    "reply_language": "English",
+    "summary_language": "Arabic",
     "model": "claude-opus-5-5",
     "effort": "low",
     "button_size": 30,
@@ -689,6 +694,7 @@ class FloatingButton:
         self.last_exe = None  # app of the last text box, for the per-app tone
         self.menu_target = (None, None, None)
         self.translation_win = None
+        self.assist_win = None
         self.updates = 0  # commits waiting on the remote branch
         self._version = None
         self.edit_ctrl = None  # UI Automation element of the text box (for its selection)
@@ -707,7 +713,8 @@ class FloatingButton:
         self.root.after(500, self.poll)
 
     HOTKEYS = {1: ("translate_hotkey", "translate"), 2: ("fix_hotkey", "fix"),
-               3: ("translate_text_hotkey", "translate_text"), 4: ("explain_hotkey", "explain")}
+               3: ("translate_text_hotkey", "translate_text"), 4: ("explain_hotkey", "explain"),
+               5: ("reply_hotkey", "reply"), 6: ("summary_hotkey", "summary")}
 
     def hotkey_loop(self):
         """RegisterHotKey delivers WM_HOTKEY to the thread that registered it."""
@@ -724,7 +731,7 @@ class FloatingButton:
             if user32.RegisterHotKey(None, hotkey_id, mods, vk):
                 registered[hotkey_id] = command
             else:
-                self.notify(f"{CONFIG[key]} is used by another app. Change {key} in config.json.")
+                self.notify(f"{CONFIG[key]} is used by another app. Change it in Settings.")
         if not registered:
             return
         msg = wintypes.MSG()
@@ -751,6 +758,10 @@ class FloatingButton:
                              lambda: self.commands.put("translate")),
             pystray.MenuItem(f"Translate selection   {(CONFIG.get('translate_text_hotkey') or '').title()}",
                              lambda: self.commands.put("translate_text")),
+            pystray.MenuItem(f"Suggest a reply   {(CONFIG.get('reply_hotkey') or '').title()}",
+                             lambda: self.commands.put("reply")),
+            pystray.MenuItem(f"Summarize selection   {(CONFIG.get('summary_hotkey') or '').title()}",
+                             lambda: self.commands.put("summary")),
             pystray.Menu.SEPARATOR,
             pystray.MenuItem("Enabled", lambda: self.commands.put("toggle"),
                              checked=lambda item: CONFIG["enabled"], default=True),
@@ -875,7 +886,8 @@ class FloatingButton:
         items = []
         for entry in self.history:
             one_line = " ".join(entry["text"].split())
-            label = ("✎ " if entry["kind"] == "fix" else "🌐 ") + (one_line[:50] + "…" if len(one_line) > 50 else one_line)
+            icon = {"fix": "✎ ", "reply": "↩ ", "summary": "≡ "}.get(entry["kind"], "🌐 ")
+            label = icon + (one_line[:50] + "…" if len(one_line) > 50 else one_line)
             items.append(pystray.MenuItem(label, copy(entry["text"])))
         return items
 
@@ -972,10 +984,15 @@ class FloatingButton:
         field("Translate to", ttk.Combobox(frame, textvariable=translate_to, values=TRANSLATE_LANGUAGES, width=40))
         explain_in = tk.StringVar(value=CONFIG.get("explain_language") or "Arabic")
         field("Explain mistakes in", ttk.Combobox(frame, textvariable=explain_in, values=["Arabic", "English"], width=40))
+        reply_in = tk.StringVar(value=CONFIG.get("reply_language") or "English")
+        field("Replies in", ttk.Combobox(frame, textvariable=reply_in, values=["English", "Arabic"], width=40))
+        summary_in = tk.StringVar(value=CONFIG.get("summary_language") or "Arabic")
+        field("Summaries in", ttk.Combobox(frame, textvariable=summary_in, values=["Arabic", "English"], width=40))
         hotkeys = {}
         for key, name in (("fix_hotkey", "Fix hotkey"), ("translate_hotkey", "Translate screen hotkey"),
                           ("translate_text_hotkey", "Translate selection hotkey"),
-                          ("explain_hotkey", "Fix and explain hotkey")):
+                          ("explain_hotkey", "Fix and explain hotkey"), ("reply_hotkey", "Suggest a reply hotkey"),
+                          ("summary_hotkey", "Summarize hotkey")):
             hotkeys[key] = tk.StringVar(value=CONFIG.get(key) or "")
             field(name, ttk.Entry(frame, textvariable=hotkeys[key], width=42))
         size = tk.IntVar(value=CONFIG["button_size"])
@@ -994,7 +1011,9 @@ class FloatingButton:
 
         def save():
             changes = {"tone": tone.get(), "translate_to": translate_to.get().strip() or "Arabic",
-                       "explain_language": explain_in.get().strip() or "Arabic", "preview": preview.get()}
+                       "explain_language": explain_in.get().strip() or "Arabic", "preview": preview.get(),
+                       "reply_language": reply_in.get().strip() or "English",
+                       "summary_language": summary_in.get().strip() or "Arabic"}
             for key, var in hotkeys.items():
                 spec = var.get().strip().lower()
                 if spec:
@@ -1009,7 +1028,8 @@ class FloatingButton:
             except (tk.TclError, ValueError):
                 error.config(text="Button size must be a number between 20 and 60")
                 return
-            for lang in (changes["translate_to"], changes["explain_language"]):
+            for lang in (changes["translate_to"], changes["explain_language"], changes["reply_language"],
+                         changes["summary_language"]):
                 if not re.fullmatch(r"[^\W\d_][\w ()-]{1,39}", lang):
                     error.config(text=f"'{lang}' is not a language name")
                     return
@@ -1055,11 +1075,9 @@ class FloatingButton:
     def translate_text_url(self):
         return CONFIG.get("translate_text_url") or CONFIG["api_url"].rsplit("/", 1)[0] + "/translate-text"
 
-    def translate_selection(self, waited=0):
-        """Ctrl+Alt+Y: translate the selected text (anywhere) into translate_to, in a popup."""
-        if modifiers_down() and waited < 40:
-            self.root.after(50, lambda: self.translate_selection(waited + 1))
-            return
+    def read_selection(self):
+        """The text selected anywhere: through UI Automation in a text box, else Ctrl+C (the
+        clipboard is put back). None when nothing is selected."""
         text = None
         try:
             ctrl = auto.GetFocusedControl()
@@ -1078,7 +1096,132 @@ class FloatingButton:
             if user32.GetClipboardSequenceNumber() != seq:
                 text = clip_get()
             clip_set(saved)
-        if not text or not text.strip():
+        return text.strip() if text and text.strip() else None
+
+    # -- suggest a reply / summarize
+    ASSIST = {
+        "reply": {"path": "suggest-reply", "title": "Suggested reply", "max": 4000, "busy": "Writing a reply…",
+                  "language": ("reply_language", "English"), "answer": "reply", "hotkey": "reply_hotkey"},
+        "summary": {"path": "summarize", "title": "Summary", "max": 12000, "busy": "Summarizing…",
+                    "language": ("summary_language", "Arabic"), "answer": "summary", "hotkey": "summary_hotkey"},
+    }
+
+    def assist(self, kind, waited=0):
+        """Ctrl+Alt+R / Ctrl+Alt+S: select a message (chat, email, page) -> reply draft / summary popup."""
+        if modifiers_down() and waited < 40:
+            self.root.after(50, lambda: self.assist(kind, waited + 1))
+            return
+        spec = self.ASSIST[kind]
+        text = self.read_selection()
+        if not text:
+            self.notify("Select a message first, then press " + (CONFIG.get(spec["hotkey"]) or "").title())
+            return
+        source = {"text": text[:spec["max"]], "exe": exe_name(user32.GetForegroundWindow())}
+        self.request_assist(kind, source)
+
+    def request_assist(self, kind, source, hint="", win=None):
+        spec = self.ASSIST[kind]
+        key, default = spec["language"]
+        language = CONFIG.get(key) or default
+        win = self.show_assist(kind, spec["busy"], language, source, hint, win)
+
+        def work():
+            payload = {"text": source["text"], "language": language}
+            if kind == "reply":
+                payload["tone"] = tone_for(source["exe"])
+                if hint.strip():
+                    payload["hint"] = hint.strip()[:300]
+            if glossary():
+                payload["keep"] = glossary()
+            if CONFIG.get("text_model"):
+                payload["model"] = CONFIG["text_model"]
+            url = CONFIG["api_url"].rsplit("/", 1)[0] + "/" + spec["path"]
+            try:
+                result = post_json(url, payload)
+                out = (result.get(spec["answer"]) or "").strip()
+                if not out:
+                    raise RuntimeError("The server sent an empty answer.")
+                self.root.after(0, lambda: (self.remember(kind, out, result.get("model")),
+                                            self.show_assist(kind, out, language, source, hint, win, done=True)))
+            except Exception as exc:
+                msg = "✗ " + str(exc)[:250]
+                self.root.after(0, lambda: self.show_assist(kind, msg, language, source, hint, win))
+        threading.Thread(target=work, daemon=True).start()
+
+    def show_assist(self, kind, text, language, source, hint="", win=None, done=False):
+        """Popup near the mouse: the reply draft / summary, Copy and Close. A reply also has a box for
+        what you want to say and Regenerate (so this popup takes the focus; the text box isn't touched)."""
+        spec = self.ASSIST[kind]
+        if win is None or not win.winfo_exists():
+            if self.assist_win is not None and self.assist_win.winfo_exists():
+                self.assist_win.destroy()
+            win = tk.Toplevel(self.root)
+            self.assist_win = win
+            win.overrideredirect(True)
+            win.attributes("-topmost", True)
+            win.configure(bg="#5b5fc7")
+            win.place_at = self.root.winfo_pointerxy()
+        for child in win.winfo_children():
+            child.destroy()
+        body = tk.Frame(win, bg="#2b2b3a")
+        body.pack(fill="both", expand=True, padx=1, pady=1)
+        tk.Label(body, text=spec["title"], bg="#2b2b3a", fg="#a9abff", font=("Segoe UI", 9, "bold"),
+                 anchor="w", padx=10).pack(fill="x", pady=(6, 0))
+        rtl = any("\u0600" <= ch <= "\u06ff" for ch in text)
+        box = tk.Text(body, wrap="word", width=60, height=min(16, max(2, text.count("\n") + len(text) // 60 + 1)),
+                      bg="#2b2b3a", fg="white", relief="flat", font=("Segoe UI", 11), padx=10, pady=6)
+        box.insert("1.0", text)
+        if rtl:
+            box.tag_configure("rtl", justify="right")
+            box.tag_add("rtl", "1.0", "end")
+        box.configure(state="disabled")
+        box.pack(fill="both", expand=True)
+        style = dict(bg="#3b3b4f", fg="white", activebackground="#5b5fc7", activeforeground="white",
+                     relief="flat", padx=12, pady=3, font=("Segoe UI", 9), cursor="hand2")
+        if kind == "reply":
+            row = tk.Frame(body, bg="#2b2b3a")
+            row.pack(fill="x", padx=10, pady=(0, 4))
+            tk.Label(row, text="What do you want to say? (optional)", bg="#2b2b3a", fg="#9a9ab0",
+                     font=("Segoe UI", 8)).pack(anchor="w")
+            entry = tk.Entry(row, bg="#3b3b4f", fg="white", insertbackground="white", relief="flat",
+                             font=("Segoe UI", 10))
+            entry.insert(0, hint)
+            entry.pack(fill="x", ipady=3)
+            entry.bind("<Button-1>", lambda e: (win.focus_force(), entry.focus_set()))
+            regenerate = lambda *_: self.request_assist(kind, source, entry.get(), win)
+            entry.bind("<Return>", regenerate)
+        bar = tk.Frame(body, bg="#2b2b3a")
+        bar.pack(fill="x", padx=6, pady=(0, 6))
+        tk.Button(bar, text="Close", command=win.destroy, **style).pack(side="right")
+        if done:
+            def copy():
+                clip_set(text)
+                win.destroy()
+                self.notify("Copied - paste it with Ctrl+V")
+            tk.Button(bar, text="Copy", command=copy, **style).pack(side="right", padx=4)
+        if kind == "reply" and not text.endswith("…"):
+            tk.Button(bar, text="Regenerate", command=regenerate, **style).pack(side="right")
+        win.bind("<Escape>", lambda e: win.destroy())
+        win.update_idletasks()
+        x, y = win.place_at
+        screen_w = user32.GetSystemMetrics(78) + user32.GetSystemMetrics(76)
+        screen_h = user32.GetSystemMetrics(79) + user32.GetSystemMetrics(77)
+        x = max(0, min(x + 12, screen_w - win.winfo_width()))
+        y = max(0, min(y + 18, screen_h - win.winfo_height() - 40))
+        win.geometry(f"+{x}+{y}")
+        if kind != "reply":  # nothing to type: don't take the focus from the app
+            hwnd = user32.GetAncestor(win.winfo_id(), 2) or int(win.wm_frame(), 16)
+            user32.SetWindowLongPtrW(hwnd, GWL_EXSTYLE, user32.GetWindowLongPtrW(hwnd, GWL_EXSTYLE)
+                                     | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW)
+        return win
+
+    def translate_selection(self, waited=0):
+        """Ctrl+Alt+Y: translate the selected text (anywhere) into translate_to, in a popup."""
+        if modifiers_down() and waited < 40:
+            self.root.after(50, lambda: self.translate_selection(waited + 1))
+            return
+        text = self.read_selection()
+        if not text:
             self.notify("Select some text first, then press " + CONFIG["translate_text_hotkey"].title())
             return
         text = text.strip()[:4000]
@@ -1196,6 +1339,9 @@ class FloatingButton:
             elif cmd == "translate_text":
                 if CONFIG["enabled"] and not self.translator.is_open:
                     self.translate_selection()
+            elif cmd in ("reply", "summary"):
+                if CONFIG["enabled"] and not self.translator.is_open:
+                    self.assist(cmd)
             elif cmd == "settings":
                 self.open_settings()
             elif cmd == "update":
