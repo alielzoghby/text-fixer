@@ -11,7 +11,8 @@
 ## التشغيل
 - أيقونة **Text Fixer** على الـ Desktop وفي الـ Start Menu (اعملهم تاني بـ `py make_shortcuts.py`).
 - `start.bat` — يشتغل في الخلفية، وتظهر أيقونته ✨ جنب الساعة (لو مش باينة: السهم ^).
-- كليك على الأيقونة = تشغيل/إيقاف. كليك يمين = المنيو: **Enabled** · **Start with Windows** · **Tone** · **Exit**.
+- كليك على الأيقونة = تشغيل/إيقاف. كليك يمين = المنيو: **Enabled** · **Start with Windows** · **Tone** · **Text model** · **Image model** · **Exit**.
+- **Text model** / **Image model**: الموديل اللي بيصلّح النص / بيترجم الصور. **Auto** = اللي متظبط على السيرفر؛ القايمة جاية من السيرفر (`/api/models`)، و**Refresh list** تحدّثها.
 - `debug.bat` — بconsole عشان تشوف أي error (الأخطاء كمان بتظهر كإشعار من الأيقونة).
 - نسخة واحدة بس بتشتغل في نفس الوقت.
 
@@ -28,6 +29,7 @@
 ## الإعدادات (`config.json`)
 - `provider`: `api` (السيرفر بتاعك) أو `claude`.
 - `api_url` / `tone` (`professional` | `friendly` | `casual` | `formal`).
+- `text_model` / `image_model`: الموديل المختار (`null` = Auto). `models_url` اختياري (الافتراضي جنب `api_url`).
 - `model` / `effort`: بيستخدموا بس مع `claude`.
 
 ملحوظات: بيصلّح الخانة كلها (Ctrl+A). بيتجاهل خانات الباسورد. النص بيتبعت للسيرفر (ومنه لـ OpenRouter) أو لـ Claude API.
