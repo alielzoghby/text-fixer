@@ -28,6 +28,7 @@
 
 ## الإعدادات (`config.json`)
 - `provider`: `api` (السيرفر بتاعك) أو `claude`.
+- **مفتاح السيرفر:** في ملف `.env` جنب `text_fixer.py` (مش بيترفع على git): `TEXT_FIXER_API_KEY=...`، ولازم يبقى نفس `API_SECRET` اللي على Vercel.
 - `api_url` / `tone` (`professional` | `friendly` | `casual` | `formal`).
 - `text_model` / `image_model`: الموديل المختار (`null` = Auto). `models_url` اختياري (الافتراضي جنب `api_url`).
 - `model` / `effort`: بيستخدموا بس مع `claude`.
