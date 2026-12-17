@@ -24,13 +24,11 @@ try:
 except Exception:
     ctypes.windll.user32.SetProcessDPIAware()
 
-import urllib.error
-import urllib.request
-
 import pystray
 import uiautomation as auto
 from PIL import Image, ImageDraw
 
+from api_client import post_json
 from translate_overlay import ScreenTranslator
 
 HERE = Path(__file__).resolve().parent
@@ -272,17 +270,7 @@ def fix_text(text):
 
 
 def fix_text_via_api(text):
-    body = json.dumps({"text": text, "tone": CONFIG["tone"]}).encode("utf-8")
-    req = urllib.request.Request(CONFIG["api_url"], data=body, method="POST",
-                                 headers={"Content-Type": "application/json"})
-    try:
-        with urllib.request.urlopen(req, timeout=30) as resp:
-            data = json.loads(resp.read().decode("utf-8"))
-    except urllib.error.HTTPError as exc:
-        detail = exc.read().decode("utf-8", "replace")
-        raise RuntimeError(f"API {exc.code}: {detail}") from exc
-    except urllib.error.URLError as exc:
-        raise RuntimeError(f"Can't reach {CONFIG['api_url']} - is the server running? ({exc.reason})") from exc
+    data = post_json(CONFIG["api_url"], {"text": text, "tone": CONFIG["tone"]})
     out = (data.get("result") or "").strip()
     if not out:
         raise RuntimeError(f"No 'result' in API response: {data}")
