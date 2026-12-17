@@ -34,6 +34,10 @@ def _api_key():
 
 API_KEY = _api_key()
 
+# Set by the app: on_response(result) after each answer, on_rate_limited() on a 429 (usage counter).
+on_response = None
+on_rate_limited = None
+
 
 def _headers(extra=None):
     headers = dict(extra or {})
@@ -78,8 +82,13 @@ def post_json(url, payload, timeout=DEFAULT_TIMEOUT):
                                      headers=_headers({"Content-Type": "application/json"}))
         try:
             with urllib.request.urlopen(req, timeout=timeout) as resp:
-                return json.loads(resp.read().decode("utf-8"))
+                result = json.loads(resp.read().decode("utf-8"))
+            if on_response:
+                on_response(result)
+            return result
         except urllib.error.HTTPError as exc:
+            if exc.code == 429 and on_rate_limited:
+                on_rate_limited()
             retry = exc.code in RETRY_STATUS
             error = ApiError(f"{_message(exc)} ({exc.code})")
         except (socket.timeout, TimeoutError):
