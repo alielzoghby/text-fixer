@@ -10,6 +10,7 @@ import json
 import math
 import os
 import queue
+import subprocess
 import sys
 import winreg
 import threading
@@ -47,6 +48,10 @@ CONFIG = {
     "translate_hotkey": "ctrl+alt+t",
     # Fix the focused text box (or just its selection) without clicking the button.
     "fix_hotkey": "ctrl+alt+f",
+    # Translate the text selected anywhere on screen into translate_to (popup with Copy).
+    "translate_text_hotkey": "ctrl+alt+y",
+    # Defaults to <api_url folder>/translate-text
+    "translate_text_url": None,
     # Approximate free-tier requests per day, for "Usage today" (Google doesn't report what's left).
     "daily_limits": {"gemini-3.5-flash-lite": 500, "gemini-3.1-flash-lite": 500, "gemini-3.8-flash": 20},
     # Gemini model per request, picked from the tray; None = the server's default ("Auto").
@@ -227,6 +232,7 @@ kernel32.OpenProcess.restype = wintypes.HANDLE
 kernel32.QueryFullProcessImageNameW.argtypes = [wintypes.HANDLE, wintypes.DWORD, wintypes.LPWSTR,
                                                 ctypes.POINTER(wintypes.DWORD)]
 kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+kernel32.WaitForSingleObject.argtypes = [wintypes.HANDLE, wintypes.DWORD]
 
 CF_UNICODETEXT = 13
 EM_GETSEL = 0x00B0
@@ -337,15 +343,15 @@ def selected_text(ctrl):
 
 
 def _win32_edit_selection(ctrl):
-    """Classic Win32 / WinForms EDIT boxes have no UIA TextPattern: ask the box (EM_GETSEL).
-    RichEdit is left out on purpose - it counts line breaks differently, so offsets would drift."""
+    """Classic Win32 / WinForms EDIT and RichEdit boxes (WordPad, older chat apps) have no UIA
+    TextPattern: ask the box for the selection (EM_GETSEL) and cut it out of its text."""
     hwnd = ctrl.NativeWindowHandle
     if not hwnd:
         return None
     cls = ctypes.create_unicode_buffer(256)
     user32.GetClassNameW(hwnd, cls, 256)
     name = cls.value.upper()
-    if "EDIT" not in name or "RICHEDIT" in name:
+    if "EDIT" not in name:
         return None
     start, end = wintypes.DWORD(), wintypes.DWORD()
     user32.SendMessageW(hwnd, EM_GETSEL, ctypes.addressof(start), ctypes.addressof(end))
@@ -353,7 +359,64 @@ def _win32_edit_selection(ctrl):
         return None
     value = ctrl.GetPattern(auto.PatternId.ValuePattern)
     full = value.Value if value is not None else ""
+    if "RICHEDIT" in name:
+        # RichEdit counts a line break as one character (\r), while some versions return \r\n.
+        full = full.replace("\r\n", "\r")
     return full[start.value:end.value]
+
+
+class GUITHREADINFO(ctypes.Structure):
+    _fields_ = [("cbSize", wintypes.DWORD), ("flags", wintypes.DWORD), ("hwndActive", wintypes.HWND),
+                ("hwndFocus", wintypes.HWND), ("hwndCapture", wintypes.HWND), ("hwndMenuOwner", wintypes.HWND),
+                ("hwndMoveSize", wintypes.HWND), ("hwndCaret", wintypes.HWND), ("rcCaret", wintypes.RECT)]
+
+
+def selection_spot(ctrl):
+    """Where the selection in a text box ends on screen: (left, top, right, bottom), or None when
+    nothing is selected. "box" when something is selected but its position is unknown."""
+    try:
+        pattern = ctrl.GetPattern(auto.PatternId.TextPattern)
+        if pattern is not None:
+            ranges = pattern.GetSelection()
+            if not ranges or not "".join(r.GetText(-1) for r in ranges).strip():
+                return None
+            rects = [r for r in ranges[-1].GetBoundingRectangles() if r.width() > 0 and r.height() > 0]
+            if not rects:
+                return "box"  # selected text scrolled out of view
+            last = rects[-1]
+            return last.left, last.top, last.right, last.bottom
+        selected = _win32_edit_selection(ctrl)
+        if not selected or not selected.strip():
+            return None
+        # Classic EDIT / RichEdit: the caret sits at the end you dragged to.
+        info = GUITHREADINFO(cbSize=ctypes.sizeof(GUITHREADINFO))
+        tid = user32.GetWindowThreadProcessId(ctrl.NativeWindowHandle, None)
+        if not user32.GetGUIThreadInfo(tid, ctypes.byref(info)) or not info.hwndCaret:
+            return "box"
+        pt = wintypes.POINT(info.rcCaret.left, info.rcCaret.top)
+        user32.ClientToScreen(info.hwndCaret, ctypes.byref(pt))
+        height = max(info.rcCaret.bottom - info.rcCaret.top, 12)
+        return pt.x, pt.y, pt.x + 1, pt.y + height
+    except Exception:  # control gone, or no selection support
+        return None
+
+
+def git(*args, timeout=60):
+    """Run git in the app folder (no console window). Returns (ok, output)."""
+    try:
+        out = subprocess.run(["git", "-c", "http.sslBackend=schannel", *args], cwd=HERE, capture_output=True,
+                             text=True, timeout=timeout, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        return out.returncode == 0, (out.stdout or out.stderr).strip()
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        return False, str(exc)
+
+
+def wait_for_exit(pid, seconds=10):
+    """Block until process `pid` is gone (used after Restart, so its hotkeys and tray are freed)."""
+    handle = kernel32.OpenProcess(0x00100000, False, pid)  # SYNCHRONIZE
+    if handle:
+        kernel32.WaitForSingleObject(handle, int(seconds * 1000))
+        kernel32.CloseHandle(handle)
 
 
 def tone_for(exe):
@@ -463,6 +526,7 @@ class FloatingButton:
         menu = tk.Menu(self.root, tearoff=0)
         for label, action in QUICK_ACTIONS:
             menu.add_command(label=label, command=lambda a=action: self.run_action(a))
+        menu.add_command(label="Translate selection (popup)", command=self.run_translate)
         menu.add_separator()
         menu.add_command(label="Turn off", command=lambda: self.commands.put("toggle"))
         menu.add_command(label="Exit Text Fixer", command=lambda: self.commands.put("exit"))
@@ -475,6 +539,9 @@ class FloatingButton:
         self.history = deque(maxlen=10)  # {"kind": "fix"|"translate", "text", "model"}
         self.last_exe = None  # app of the last text box, for the per-app tone
         self.menu_target = (None, None, None)
+        self.translation_win = None
+        self.updates = 0  # commits waiting on the remote branch
+        self._version = None
         self.edit_ctrl = None  # UI Automation element of the text box (for its selection)
         self.preview_win = None
         self.tray = self.build_tray()
@@ -482,12 +549,14 @@ class FloatingButton:
         api_client.on_response = self.on_api_response
         api_client.on_rate_limited = self.on_rate_limited
         self.refresh_models(quiet=True)
+        self.check_updates(quiet=True)
         self.translator = ScreenTranslator(self.root, CONFIG, clip_set, self.notify, on_close=lambda: None,
                                            on_result=self.on_translation)
         threading.Thread(target=self.hotkey_loop, daemon=True).start()
         self.root.after(500, self.poll)
 
-    HOTKEYS = {1: ("translate_hotkey", "translate"), 2: ("fix_hotkey", "fix")}
+    HOTKEYS = {1: ("translate_hotkey", "translate"), 2: ("fix_hotkey", "fix"),
+               3: ("translate_text_hotkey", "translate_text")}
 
     def hotkey_loop(self):
         """RegisterHotKey delivers WM_HOTKEY to the thread that registered it."""
@@ -529,12 +598,15 @@ class FloatingButton:
         menu = pystray.Menu(
             pystray.MenuItem(f"Translate screen   {CONFIG['translate_hotkey'].title()}",
                              lambda: self.commands.put("translate")),
+            pystray.MenuItem(f"Translate selection   {(CONFIG.get('translate_text_hotkey') or '').title()}",
+                             lambda: self.commands.put("translate_text")),
             pystray.Menu.SEPARATOR,
             pystray.MenuItem("Enabled", lambda: self.commands.put("toggle"),
                              checked=lambda item: CONFIG["enabled"], default=True),
             pystray.MenuItem("Start with Windows", toggle_startup,
                              checked=lambda item: is_startup_enabled()),
-            pystray.MenuItem("Tone", pystray.Menu(lambda: [tone_item(t) for t in TONES] + self.app_tone_items())),
+            pystray.MenuItem("Tone", pystray.Menu(lambda: [tone_item(t) for t in TONES] + self.app_tone_items() + [
+                pystray.MenuItem("Per-app tones", pystray.Menu(lambda: self.all_app_tone_items()))])),
             pystray.MenuItem("Translate to", pystray.Menu(lambda: self.language_items())),
             pystray.MenuItem("Preview before replacing",
                              lambda: (save_settings(preview=not CONFIG.get("preview")), self.tray.update_menu()),
@@ -544,6 +616,11 @@ class FloatingButton:
             pystray.MenuItem("Text model", pystray.Menu(lambda: self.model_items("text_model", "text"))),
             pystray.MenuItem("Image model", pystray.Menu(lambda: self.model_items("image_model", "image"))),
             pystray.Menu.SEPARATOR,
+            pystray.MenuItem(lambda item: self.version_label(), None, enabled=False),
+            pystray.MenuItem(lambda item: self.update_label(), lambda: self.commands.put("update"),
+                             visible=lambda item: bool(self.updates)),
+            pystray.MenuItem("Check for updates", lambda: self.check_updates(quiet=False)),
+            pystray.MenuItem("Restart", lambda: self.commands.put("restart")),
             pystray.MenuItem("Exit", lambda: self.commands.put("exit")),
         )
         return pystray.Icon(APP_NAME, make_icon(CONFIG["enabled"]), self.tray_title(), menu)
@@ -593,7 +670,10 @@ class FloatingButton:
         exe = self.last_exe
         if not exe:
             return []
+        return [pystray.Menu.SEPARATOR, pystray.MenuItem(f"For {exe}", pystray.Menu(*self.tone_choices(exe)))]
 
+    def tone_choices(self, exe):
+        """Radio items for one app's tone; "Same as above" removes the app's own tone."""
         def pick(tone):
             def do():
                 tones = dict(CONFIG.get("app_tones") or {})
@@ -610,7 +690,15 @@ class FloatingButton:
                                   checked=lambda item: not current, radio=True)]
         items += [pystray.MenuItem(t.capitalize(), pick(t), checked=lambda item, t=t: current == t, radio=True)
                   for t in TONES]
-        return [pystray.Menu.SEPARATOR, pystray.MenuItem(f"For {exe}", pystray.Menu(*items))]
+        return items
+
+    def all_app_tone_items(self):
+        """Tone > Per-app tones: every app that has its own tone, to change or remove it."""
+        tones = CONFIG.get("app_tones") or {}
+        if not tones:
+            return [pystray.MenuItem("None yet - use Tone > For <app>", None, enabled=False)]
+        return [pystray.MenuItem(f"{exe}: {tone}", pystray.Menu(*self.tone_choices(exe)))
+                for exe, tone in sorted(tones.items())]
 
     def language_items(self):
         langs = list(TRANSLATE_LANGUAGES)
@@ -635,6 +723,147 @@ class FloatingButton:
             label = ("✎ " if entry["kind"] == "fix" else "🌐 ") + (one_line[:50] + "…" if len(one_line) > 50 else one_line)
             items.append(pystray.MenuItem(label, copy(entry["text"])))
         return items
+
+    # -- updates
+    def version_label(self):
+        if self._version is None:
+            ok, out = git("log", "-1", "--format=%h %cd", "--date=format:%Y-%m-%d", timeout=10)
+            self._version = out if ok else "unknown"
+        return f"Version {self._version}"
+
+    def update_label(self):
+        return f"Update and restart ({self.updates} new change{'s' if self.updates != 1 else ''})"
+
+    def check_updates(self, quiet=True):
+        """git fetch, then count the commits this copy doesn't have yet (in the background)."""
+        def work():
+            ok, out = git("fetch", "--quiet")
+            if ok:
+                ok, out = git("rev-list", "--count", "HEAD..@{u}", timeout=10)
+            if not ok:
+                if not quiet:
+                    self.notify(f"Couldn't check for updates: {out.splitlines()[-1] if out else 'git failed'}"[:250])
+                return
+            self.updates = int(out or 0)
+            self.tray.update_menu()
+            if self.updates:
+                self.notify(f"Update available ({self.updates} new) - tray > Update and restart")
+            elif not quiet:
+                self.notify("Text Fixer is up to date")
+        threading.Thread(target=work, daemon=True).start()
+
+    def update_and_restart(self):
+        def work():
+            before = git("rev-parse", "HEAD", timeout=10)[1]
+            ok, out = git("pull", "--ff-only", timeout=120)
+            if not ok:
+                self.notify(f"Update failed: {out.splitlines()[-1] if out else 'git pull failed'}"[:250])
+                return
+            ok, changed = git("diff", "--name-only", before, "HEAD", timeout=10)
+            if ok and "requirements.txt" in changed.split():
+                self.notify("Installing new requirements…")
+                subprocess.run([sys.executable.replace("pythonw.exe", "python.exe"), "-m", "pip", "install", "-q",
+                                "-r", str(HERE / "requirements.txt")], cwd=HERE,
+                               creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+            self.commands.put("restart")
+        self.notify("Updating…")
+        threading.Thread(target=work, daemon=True).start()
+
+    def restart(self):
+        """Start a fresh copy that waits for this one to exit (hotkeys, tray icon, single-instance lock)."""
+        subprocess.Popen([sys.executable, str(HERE / "text_fixer.py"), "--after", str(os.getpid())], cwd=HERE,
+                         creationflags=getattr(subprocess, "DETACHED_PROCESS", 0) | getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        self.tray.stop()
+        self.root.destroy()
+
+    # -- translate the selection
+    def translate_text_url(self):
+        return CONFIG.get("translate_text_url") or CONFIG["api_url"].rsplit("/", 1)[0] + "/translate-text"
+
+    def translate_selection(self, waited=0):
+        """Ctrl+Alt+Y: translate the selected text (anywhere) into translate_to, in a popup."""
+        if modifiers_down() and waited < 40:
+            self.root.after(50, lambda: self.translate_selection(waited + 1))
+            return
+        text = None
+        try:
+            ctrl = auto.GetFocusedControl()
+            if ctrl is not None and ctrl.ProcessId != self.pid:
+                text = selected_text(ctrl)
+        except Exception:
+            pass
+        if text is None:
+            # Selection outside a text box (web page, PDF, chat history): copy it, then put the clipboard back.
+            saved = clip_get()
+            seq = user32.GetClipboardSequenceNumber()
+            send_ctrl("C")
+            deadline = time.time() + 1.0
+            while user32.GetClipboardSequenceNumber() == seq and time.time() < deadline:
+                time.sleep(0.02)
+            if user32.GetClipboardSequenceNumber() != seq:
+                text = clip_get()
+            clip_set(saved)
+        if not text or not text.strip():
+            self.notify("Select some text first, then press " + CONFIG["translate_text_hotkey"].title())
+            return
+        text = text.strip()[:4000]
+        language = CONFIG["translate_to"]
+        popup = self.show_translation("Translating…", language)
+
+        def work():
+            payload = {"text": text, "targetLanguage": language}
+            if CONFIG.get("text_model"):
+                payload["model"] = CONFIG["text_model"]
+            try:
+                result = post_json(self.translate_text_url(), payload)
+                out = (result.get("translation") or "").strip()
+                self.root.after(0, lambda: (self.remember("translate", out, result.get("model")),
+                                            self.show_translation(out, language, popup)))
+            except Exception as exc:
+                msg = str(exc)[:250]
+                self.root.after(0, lambda: self.show_translation("✗ " + msg, language, popup))
+        threading.Thread(target=work, daemon=True).start()
+
+    def show_translation(self, text, language, win=None):
+        """Popup near the mouse with the translation, Copy and Close. Reuses `win` to fill in the answer."""
+        if win is None or not win.winfo_exists():
+            if self.translation_win is not None and self.translation_win.winfo_exists():
+                self.translation_win.destroy()
+            win = tk.Toplevel(self.root)
+            self.translation_win = win
+            win.overrideredirect(True)
+            win.attributes("-topmost", True)
+            win.configure(bg="#5b5fc7")
+            win.place_at = self.root.winfo_pointerxy()
+        for child in win.winfo_children():
+            child.destroy()
+        body = tk.Frame(win, bg="#2b2b3a")
+        body.pack(fill="both", expand=True, padx=1, pady=1)
+        rtl = language.strip().lower() in ("arabic", "hebrew", "persian", "farsi", "urdu")
+        box = tk.Text(body, wrap="word", width=55, height=min(14, max(2, text.count("\n") + len(text) // 55 + 1)),
+                      bg="#2b2b3a", fg="white", relief="flat", font=("Segoe UI", 11), padx=10, pady=8)
+        box.insert("1.0", text)
+        if rtl:
+            box.tag_configure("rtl", justify="right")
+            box.tag_add("rtl", "1.0", "end")
+        box.configure(state="disabled")
+        box.pack(fill="both", expand=True)
+        bar = tk.Frame(body, bg="#2b2b3a")
+        bar.pack(fill="x", padx=6, pady=(0, 6))
+        style = dict(bg="#3b3b4f", fg="white", activebackground="#5b5fc7", activeforeground="white",
+                     relief="flat", padx=12, pady=3, font=("Segoe UI", 9), cursor="hand2")
+        tk.Button(bar, text="Close", command=win.destroy, **style).pack(side="right")
+        if not text.startswith(("Translating", "✗")):
+            tk.Button(bar, text="Copy", command=lambda: (clip_set(text), win.destroy()), **style).pack(side="right", padx=4)
+        win.update_idletasks()
+        x, y = win.place_at
+        screen_w = user32.GetSystemMetrics(78) + user32.GetSystemMetrics(76)
+        x = max(0, min(x + 12, screen_w - win.winfo_width()))
+        win.geometry(f"+{x}+{y + 18}")
+        hwnd = user32.GetAncestor(win.winfo_id(), 2) or int(win.wm_frame(), 16)
+        user32.SetWindowLongPtrW(hwnd, GWL_EXSTYLE,
+                                 user32.GetWindowLongPtrW(hwnd, GWL_EXSTYLE) | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW)
+        return win
 
     # -- usage
     def on_api_response(self, result):
@@ -687,6 +916,14 @@ class FloatingButton:
             elif cmd == "fix":
                 if CONFIG["enabled"] and not self.busy and not self.translator.is_open:
                     self.hotkey_fix()
+            elif cmd == "translate_text":
+                if CONFIG["enabled"] and not self.translator.is_open:
+                    self.translate_selection()
+            elif cmd == "update":
+                self.update_and_restart()
+            elif cmd == "restart":
+                self.restart()
+                return False
             elif cmd == "translate":
                 if not self.translator.is_open and not self.busy:
                     self.hide()
@@ -739,10 +976,20 @@ class FloatingButton:
             self.hide()
             return
         screen_w = user32.GetSystemMetrics(78) + user32.GetSystemMetrics(76)  # virtual screen
-        x = r.right + 6
-        if x + self.size > screen_w:
-            x = r.right - self.size - 6  # no room on the right: sit inside the box
-        y = r.top + max(0, (min(r.height(), 120) - self.size) // 2)
+        spot = selection_spot(ctrl)
+        if isinstance(spot, tuple):
+            # Something is selected: sit right after it (a click fixes just that part).
+            left, top, right, bottom = spot
+            x = right + 4
+            if x + self.size > screen_w:
+                x = left - self.size - 4
+            y = top + (bottom - top - self.size) // 2
+        else:
+            # Nothing selected (or the selection is out of view): next to the text box, as before.
+            x = r.right + 6
+            if x + self.size > screen_w:
+                x = r.right - self.size - 6  # no room on the right: sit inside the box
+            y = r.top + max(0, (min(r.height(), 120) - self.size) // 2)
         self.target_hwnd = user32.GetForegroundWindow()
         self.edit_hwnd = ctrl.NativeWindowHandle or None
         self.edit_ctrl = ctrl
@@ -761,6 +1008,10 @@ class FloatingButton:
     def run_action(self, action):
         target, edit_hwnd, ctrl = self.menu_target
         self.when_focused(target, lambda: self.on_click(action, target, edit_hwnd, ctrl))
+
+    def run_translate(self):
+        target = self.menu_target[0]
+        self.when_focused(target, self.translate_selection)
 
     def when_focused(self, target, then, waited=0):
         """Hand the focus back to the text box's window (the menu / popup took it), wait until a
@@ -950,6 +1201,11 @@ def already_running():
 
 
 if __name__ == "__main__":
+    if "--after" in sys.argv:  # started by Restart: let the old copy release its hotkeys / tray / lock
+        try:
+            wait_for_exit(int(sys.argv[sys.argv.index("--after") + 1]))
+        except (IndexError, ValueError):
+            pass
     if already_running():
         sys.exit(0)
     FloatingButton().run()
