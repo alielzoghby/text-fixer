@@ -28,7 +28,7 @@ import pystray
 import uiautomation as auto
 from PIL import Image, ImageDraw
 
-from api_client import post_json
+from api_client import get_json, post_json
 from translate_overlay import ScreenTranslator
 
 HERE = Path(__file__).resolve().parent
@@ -42,6 +42,11 @@ CONFIG = {
     "translate_url": "https://ai-text-iota.vercel.app/api/translate-image",
     "translate_to": "Arabic",
     "translate_hotkey": "ctrl+alt+t",
+    # Gemini model per request, picked from the tray; None = the server's default ("Auto").
+    "text_model": None,
+    "image_model": None,
+    # Defaults to <api_url folder>/models, e.g. https://.../api/models
+    "models_url": None,
     "model": "claude-opus-5-5",
     "effort": "low",
     "button_size": 30,
@@ -55,7 +60,7 @@ TONES = ["professional", "friendly", "casual", "formal"]
 
 
 def save_settings(**changes):
-    """Persist tray choices (enabled, tone) into config.json, keeping its other keys."""
+    """Persist tray choices (enabled, tone, models) into config.json, keeping its other keys."""
     CONFIG.update(changes)
     data = json.loads(cfg_file.read_text(encoding="utf-8")) if cfg_file.exists() else {}
     data.update(changes)
@@ -270,7 +275,10 @@ def fix_text(text):
 
 
 def fix_text_via_api(text):
-    data = post_json(CONFIG["api_url"], {"text": text, "tone": CONFIG["tone"]})
+    payload = {"text": text, "tone": CONFIG["tone"]}
+    if CONFIG.get("text_model"):
+        payload["model"] = CONFIG["text_model"]
+    data = post_json(CONFIG["api_url"], payload)
     out = (data.get("result") or "").strip()
     if not out:
         raise RuntimeError(f"No 'result' in API response: {data}")
@@ -337,8 +345,10 @@ class FloatingButton:
 
         # Tray menu callbacks run on pystray's thread; they hand work to Tk through this queue.
         self.commands = queue.Queue()
+        self.models = None  # GET /api/models answer; None until it arrives
         self.tray = self.build_tray()
         threading.Thread(target=self.tray.run, daemon=True).start()
+        self.refresh_models(quiet=True)
         self.translator = ScreenTranslator(self.root, CONFIG, clip_set, self.notify, on_close=lambda: None)
         threading.Thread(target=self.hotkey_loop, daemon=True).start()
         self.root.after(500, self.poll)
@@ -383,10 +393,51 @@ class FloatingButton:
             pystray.MenuItem("Start with Windows", toggle_startup,
                              checked=lambda item: is_startup_enabled()),
             pystray.MenuItem("Tone", pystray.Menu(*[tone_item(t) for t in TONES])),
+            pystray.MenuItem("Text model", pystray.Menu(lambda: self.model_items("text_model", "text"))),
+            pystray.MenuItem("Image model", pystray.Menu(lambda: self.model_items("image_model", "image"))),
             pystray.Menu.SEPARATOR,
             pystray.MenuItem("Exit", lambda: self.commands.put("exit")),
         )
         return pystray.Icon(APP_NAME, make_icon(CONFIG["enabled"]), self.tray_title(), menu)
+
+    # -- models
+    def models_url(self):
+        return CONFIG.get("models_url") or CONFIG["api_url"].rsplit("/", 1)[0] + "/models"
+
+    def refresh_models(self, quiet=False):
+        """Ask the server which models it runs on and which may be picked (in the background)."""
+        def work():
+            try:
+                self.models = get_json(self.models_url())
+            except Exception as exc:  # offline, old server without /api/models
+                if not quiet:
+                    self.notify(f"Couldn't load the model list: {exc}"[:250])
+                return
+            allowed = self.models.get("allowed") or []
+            for key in ("text_model", "image_model"):
+                if CONFIG.get(key) and CONFIG[key] not in allowed:
+                    self.notify(f"{CONFIG[key]} is no longer offered by the server - back to Auto.")
+                    save_settings(**{key: None})
+            self.tray.update_menu()
+        threading.Thread(target=work, daemon=True).start()
+
+    def model_items(self, key, kind):
+        """Radio items for the "Text model" / "Image model" submenus."""
+        def pick(model):
+            return lambda: (save_settings(**{key: model}), self.tray.update_menu())
+
+        default = (self.models or {}).get(kind)
+        items = [pystray.MenuItem(f"Auto ({default})" if default else "Auto (server default)", pick(None),
+                                  checked=lambda item: not CONFIG.get(key), radio=True)]
+        choices = list((self.models or {}).get("allowed") or [])
+        if CONFIG.get(key) and CONFIG[key] not in choices:
+            choices.append(CONFIG[key])  # list not loaded yet: still show the saved pick
+        for model in choices:
+            items.append(pystray.MenuItem(model, pick(model),
+                                          checked=lambda item, m=model: CONFIG.get(key) == m, radio=True))
+        items += [pystray.Menu.SEPARATOR,
+                  pystray.MenuItem("Refresh list", lambda: self.refresh_models())]
+        return items
 
     def tray_title(self):
         return f"Text Fixer - {'On' if CONFIG['enabled'] else 'Off'}"

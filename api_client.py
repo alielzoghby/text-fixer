@@ -30,6 +30,19 @@ def _message(exc):
     return exc.reason or "Request failed"
 
 
+def get_json(url, timeout=15):
+    """GET a small JSON document (no retry: callers can simply ask again)."""
+    try:
+        with urllib.request.urlopen(url, timeout=timeout) as resp:
+            return json.loads(resp.read().decode("utf-8"))
+    except urllib.error.HTTPError as exc:
+        raise ApiError(f"{_message(exc)} ({exc.code})") from exc
+    except (urllib.error.URLError, socket.timeout, TimeoutError) as exc:
+        raise ApiError(f"Can't reach the server ({getattr(exc, 'reason', exc)})") from exc
+    except ValueError as exc:
+        raise ApiError("The server sent an unreadable answer.") from exc
+
+
 def post_json(url, payload, timeout=DEFAULT_TIMEOUT):
     body = json.dumps(payload).encode("utf-8")
     for attempt in (1, 2):

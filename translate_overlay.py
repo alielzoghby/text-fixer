@@ -536,9 +536,12 @@ def encode_image(img):
     return base64.b64encode(data).decode("ascii"), mime
 
 
-def call_translate_api(url, img, target_language):
+def call_translate_api(url, img, target_language, model=None):
     image_b64, mime = encode_image(img)
-    return post_json(url, {"image": image_b64, "mimeType": mime, "targetLanguage": target_language})
+    payload = {"image": image_b64, "mimeType": mime, "targetLanguage": target_language}
+    if model:
+        payload["model"] = model
+    return post_json(url, payload)
 
 
 # ------------------------------------------------------------------ overlay
@@ -639,7 +642,8 @@ class ScreenTranslator:
     def _work(self):
         try:
             self.results.put(("ok", call_translate_api(self.config["translate_url"], self.crop,
-                                                       self.config["translate_to"])))
+                                                       self.config["translate_to"],
+                                                       self.config.get("image_model"))))
         except Exception as exc:  # network, API, parsing
             self.results.put(("error", str(exc)))
 
