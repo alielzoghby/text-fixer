@@ -3,3 +3,5 @@ __pycache__/
 # Machine-specific shortcut (points at this PC's Python); recreate with: py make_shortcuts.py
 *.lnk
 .env
+# Per-day request counts (usage.py)
+usage.json

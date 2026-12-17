@@ -2,11 +2,13 @@
 translation drawn over a blurred copy of that box (like Google Lens / Circle to Search).
 """
 import base64
+import hashlib
 import io
 import math
 import queue
 import threading
 import tkinter as tk
+from collections import OrderedDict
 
 import arabic_reshaper
 from bidi.algorithm import get_display
@@ -520,11 +522,11 @@ def rounded_onto(top, bottom, box):
 
 
 # ------------------------------------------------------------------ API
-def encode_image(img):
+def encode_image(img, max_side=2000):
     img = img.convert("RGB")
     longest = max(img.size)
-    if longest > 2000:
-        scale = 2000 / longest
+    if longest > max_side:
+        scale = max_side / longest
         img = img.resize((int(img.width * scale), int(img.height * scale)), Image.LANCZOS)
     buf = io.BytesIO()
     img.save(buf, "PNG", optimize=True)
@@ -536,22 +538,36 @@ def encode_image(img):
     return base64.b64encode(data).decode("ascii"), mime
 
 
-def call_translate_api(url, img, target_language, model=None):
-    image_b64, mime = encode_image(img)
+# The same picture, language and model again -> answer from memory (no wait, no quota).
+_cache = OrderedDict()
+CACHE_SIZE = 20
+
+
+def call_translate_api(url, img, target_language, model=None, max_side=2000):
+    image_b64, mime = encode_image(img, max_side)
+    key = hashlib.sha256(f"{target_language}|{model}|{mime}|{image_b64}".encode()).hexdigest()
+    if key in _cache:
+        _cache.move_to_end(key)
+        return _cache[key]
     payload = {"image": image_b64, "mimeType": mime, "targetLanguage": target_language}
     if model:
         payload["model"] = model
-    return post_json(url, payload)
+    result = post_json(url, payload)
+    _cache[key] = result
+    if len(_cache) > CACHE_SIZE:
+        _cache.popitem(last=False)
+    return result
 
 
 # ------------------------------------------------------------------ overlay
 class ScreenTranslator:
-    def __init__(self, root, config, copy_text, notify, on_close):
+    def __init__(self, root, config, copy_text, notify, on_close, on_result=None):
         self.root = root
         self.config = config
         self.copy_text = copy_text
         self.notify = notify
         self.on_close = on_close
+        self.on_result = on_result  # called with each answer (history, fallback notice)
         self.win = None
 
     @property
@@ -643,7 +659,8 @@ class ScreenTranslator:
         try:
             self.results.put(("ok", call_translate_api(self.config["translate_url"], self.crop,
                                                        self.config["translate_to"],
-                                                       self.config.get("image_model"))))
+                                                       self.config.get("image_model"),
+                                                       int(self.config.get("image_max_side") or 2000))))
         except Exception as exc:  # network, API, parsing
             self.results.put(("error", str(exc)))
 
@@ -662,6 +679,8 @@ class ScreenTranslator:
             self.close()
             return
         self.result = payload
+        if self.on_result:
+            self.on_result(payload)
         self.mode = "lines" if payload.get("blocks") else "paragraph"
         self.show_result()
 

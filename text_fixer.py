@@ -14,6 +14,7 @@ import sys
 import winreg
 import threading
 import time
+from collections import deque
 import tkinter as tk
 from ctypes import wintypes
 from pathlib import Path
@@ -28,6 +29,8 @@ import pystray
 import uiautomation as auto
 from PIL import Image, ImageDraw
 
+import api_client
+import usage
 from api_client import get_json, post_json
 from translate_overlay import ScreenTranslator
 
@@ -42,11 +45,21 @@ CONFIG = {
     "translate_url": "https://ai-text-iota.vercel.app/api/translate-image",
     "translate_to": "Arabic",
     "translate_hotkey": "ctrl+alt+t",
+    # Fix the focused text box (or just its selection) without clicking the button.
+    "fix_hotkey": "ctrl+alt+f",
+    # Approximate free-tier requests per day, for "Usage today" (Google doesn't report what's left).
+    "daily_limits": {"gemini-3.5-flash-lite": 500, "gemini-3.1-flash-lite": 500, "gemini-3.8-flash": 20},
     # Gemini model per request, picked from the tray; None = the server's default ("Auto").
     "text_model": None,
     "image_model": None,
     # Defaults to <api_url folder>/models, e.g. https://.../api/models
     "models_url": None,
+    # Show the result in a popup (Apply / Copy / Cancel) before it replaces the text.
+    "preview": False,
+    # Tone per app, by exe name, e.g. {"ms-teams.exe": "friendly", "outlook.exe": "professional"}
+    "app_tones": {},
+    # Screenshots are scaled down to this many px on the longest side before upload.
+    "image_max_side": 2000,
     "model": "claude-opus-5-5",
     "effort": "low",
     "button_size": 30,
@@ -57,6 +70,14 @@ if cfg_file.exists():
     CONFIG.update(json.loads(cfg_file.read_text(encoding="utf-8")))
 
 TONES = ["professional", "friendly", "casual", "formal"]
+TRANSLATE_LANGUAGES = ["Arabic", "English", "French", "German", "Spanish", "Turkish"]
+# Right-click commands on the button: (label, action sent to the server). Left click = "fix".
+QUICK_ACTIONS = [
+    ("Shorten", "shorten"),
+    ("More formal", "formal"),
+    ("Friendlier", "friendlier"),
+    ("Translate to Arabic", "arabic"),
+]
 
 
 def save_settings(**changes):
@@ -156,6 +177,15 @@ Return the same message rewritten as correct, natural, professional English:
 
 Output only the rewritten message - no quotes, no explanation."""
 
+# Extra instruction per quick action for the "claude" provider (the server has its own copy).
+ACTION_NOTES = {
+    "shorten": "Also make it noticeably shorter and more concise, keeping every key point.",
+    "formal": "Make it more formal and polished, polite and suitable for a manager or a client.",
+    "friendlier": "Make it warmer, softer and more polite while saying the same thing.",
+    "arabic": "Instead of English, return it in natural, clear Arabic (simple Modern Standard Arabic); "
+              "keep names, numbers, code and technical terms in English.",
+}
+
 # ---------------------------------------------------------------- Win32 bits
 user32 = ctypes.WinDLL("user32", use_last_error=True)
 kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
@@ -188,8 +218,18 @@ kernel32.GlobalLock.restype = ctypes.c_void_p
 kernel32.GlobalUnlock.argtypes = [wintypes.HGLOBAL]
 kernel32.GlobalFree.argtypes = [wintypes.HGLOBAL]
 kernel32.GlobalFree.restype = wintypes.HGLOBAL
+user32.GetWindowThreadProcessId.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.DWORD)]
+user32.SetForegroundWindow.argtypes = [wintypes.HWND]
+user32.GetAsyncKeyState.argtypes = [ctypes.c_int]
+user32.GetAsyncKeyState.restype = ctypes.c_short
+kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+kernel32.OpenProcess.restype = wintypes.HANDLE
+kernel32.QueryFullProcessImageNameW.argtypes = [wintypes.HANDLE, wintypes.DWORD, wintypes.LPWSTR,
+                                                ctypes.POINTER(wintypes.DWORD)]
+kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
 
 CF_UNICODETEXT = 13
+EM_GETSEL = 0x00B0
 HWND_TOPMOST = wintypes.HWND(-1)
 SWP_NOSIZE, SWP_NOACTIVATE, SWP_SHOWWINDOW, SWP_HIDEWINDOW = 0x1, 0x10, 0x40, 0x80
 GWL_EXSTYLE = -20
@@ -256,6 +296,71 @@ def send_ctrl(letter):
     user32.keybd_event(VK_CONTROL, 0, KEYEVENTF_KEYUP, 0)
 
 
+def exe_name(hwnd):
+    """'ms-teams.exe' for a window, or None."""
+    if not hwnd:
+        return None
+    pid = wintypes.DWORD()
+    user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+    handle = kernel32.OpenProcess(0x1000, False, pid.value)  # PROCESS_QUERY_LIMITED_INFORMATION
+    if not handle:
+        return None
+    try:
+        buf = ctypes.create_unicode_buffer(1024)
+        size = wintypes.DWORD(len(buf))
+        if not kernel32.QueryFullProcessImageNameW(handle, 0, buf, ctypes.byref(size)):
+            return None
+        return Path(buf.value).name.lower()
+    finally:
+        kernel32.CloseHandle(handle)
+
+
+def modifiers_down():
+    """Ctrl / Alt / Shift / Win still physically held (e.g. right after Ctrl+Alt+F)."""
+    return any(user32.GetAsyncKeyState(vk) & 0x8000 for vk in (VK_CONTROL, VK_MENU, VK_SHIFT, VK_LWIN, VK_RWIN))
+
+
+def selected_text(ctrl):
+    """The text selected in a text box, read through UI Automation, or None.
+    (Not via Ctrl+C: editors like VS Code copy the whole line when nothing is selected.)"""
+    if ctrl is None:
+        return None
+    try:
+        pattern = ctrl.GetPattern(auto.PatternId.TextPattern)
+        if pattern is not None:
+            text = "".join(r.GetText(-1) for r in pattern.GetSelection())
+        else:
+            text = _win32_edit_selection(ctrl)
+        return text if text and text.strip() else None
+    except Exception:  # control gone, or no selection support
+        return None
+
+
+def _win32_edit_selection(ctrl):
+    """Classic Win32 / WinForms EDIT boxes have no UIA TextPattern: ask the box (EM_GETSEL).
+    RichEdit is left out on purpose - it counts line breaks differently, so offsets would drift."""
+    hwnd = ctrl.NativeWindowHandle
+    if not hwnd:
+        return None
+    cls = ctypes.create_unicode_buffer(256)
+    user32.GetClassNameW(hwnd, cls, 256)
+    name = cls.value.upper()
+    if "EDIT" not in name or "RICHEDIT" in name:
+        return None
+    start, end = wintypes.DWORD(), wintypes.DWORD()
+    user32.SendMessageW(hwnd, EM_GETSEL, ctypes.addressof(start), ctypes.addressof(end))
+    if end.value <= start.value:
+        return None
+    value = ctrl.GetPattern(auto.PatternId.ValuePattern)
+    full = value.Value if value is not None else ""
+    return full[start.value:end.value]
+
+
+def tone_for(exe):
+    """The app's own tone if one is set, else the global tone."""
+    return (CONFIG.get("app_tones") or {}).get(exe) or CONFIG["tone"]
+
+
 def select_all(edit_hwnd):
     send_ctrl("A")
     # Classic Win32/WinForms edit boxes may ignore Ctrl+A: select through the control itself.
@@ -268,27 +373,30 @@ def select_all(edit_hwnd):
 
 
 # ------------------------------------------------------------------ Claude
-def fix_text(text):
+def fix_text(text, action="fix", tone=None):
+    """Returns (rewritten text, model that answered or None)."""
     if CONFIG["provider"] == "api":
-        return fix_text_via_api(text)
-    return fix_text_via_claude(text)
+        return fix_text_via_api(text, action, tone or CONFIG["tone"])
+    return fix_text_via_claude(text, action), CONFIG["model"]
 
 
-def fix_text_via_api(text):
-    payload = {"text": text, "tone": CONFIG["tone"]}
+def fix_text_via_api(text, action="fix", tone=None):
+    payload = {"text": text, "tone": tone or CONFIG["tone"]}
+    if action != "fix":
+        payload["action"] = action
     if CONFIG.get("text_model"):
         payload["model"] = CONFIG["text_model"]
     data = post_json(CONFIG["api_url"], payload)
     out = (data.get("result") or "").strip()
     if not out:
         raise RuntimeError(f"No 'result' in API response: {data}")
-    return out
+    return out, data.get("model")
 
 
 _client = None
 
 
-def fix_text_via_claude(text):
+def fix_text_via_claude(text, action="fix"):
     global _client
     if _client is None:
         import anthropic
@@ -299,7 +407,7 @@ def fix_text_via_claude(text):
         betas=["server-side-fallback-2026-07-01"],
         fallbacks="default",
         output_config={"effort": CONFIG["effort"]},
-        system=SYSTEM_PROMPT,
+        system=SYSTEM_PROMPT + ("\n\n" + ACTION_NOTES[action] if action in ACTION_NOTES else ""),
         messages=[{"role": "user", "content": f"<text>\n{text}\n</text>"}],
     )
     if resp.stop_reason == "refusal":
@@ -312,6 +420,21 @@ def fix_text_via_claude(text):
 
 # --------------------------------------------------------------------- UI
 EDITABLE_TYPES = {"EditControl", "DocumentControl"}
+
+
+def is_editable(ctrl):
+    """A text box you can type in. Browsers and Electron apps report every web page as a
+    read-only DocumentControl: without this check the button showed on any page, and a click
+    copied the whole page and pasted over it."""
+    if ctrl.ControlTypeName not in EDITABLE_TYPES or getattr(ctrl, "IsPassword", False):
+        return False
+    try:
+        value = ctrl.GetPattern(auto.PatternId.ValuePattern)
+        if value is not None and value.IsReadOnly:
+            return False
+    except Exception:
+        pass  # no ValuePattern (e.g. Word): keep the old behaviour
+    return True
 
 
 class FloatingButton:
@@ -338,37 +461,56 @@ class FloatingButton:
 
         self.label.bind("<Button-1>", lambda e: self.on_click())
         menu = tk.Menu(self.root, tearoff=0)
+        for label, action in QUICK_ACTIONS:
+            menu.add_command(label=label, command=lambda a=action: self.run_action(a))
+        menu.add_separator()
         menu.add_command(label="Turn off", command=lambda: self.commands.put("toggle"))
         menu.add_command(label="Exit Text Fixer", command=lambda: self.commands.put("exit"))
-        self.label.bind("<Button-3>", lambda e: menu.tk_popup(e.x_root, e.y_root))
+        self.label.bind("<Button-3>", lambda e: self.open_menu(menu, e))
         self.hide()
 
         # Tray menu callbacks run on pystray's thread; they hand work to Tk through this queue.
         self.commands = queue.Queue()
         self.models = None  # GET /api/models answer; None until it arrives
+        self.history = deque(maxlen=10)  # {"kind": "fix"|"translate", "text", "model"}
+        self.last_exe = None  # app of the last text box, for the per-app tone
+        self.menu_target = (None, None, None)
+        self.edit_ctrl = None  # UI Automation element of the text box (for its selection)
+        self.preview_win = None
         self.tray = self.build_tray()
         threading.Thread(target=self.tray.run, daemon=True).start()
+        api_client.on_response = self.on_api_response
+        api_client.on_rate_limited = self.on_rate_limited
         self.refresh_models(quiet=True)
-        self.translator = ScreenTranslator(self.root, CONFIG, clip_set, self.notify, on_close=lambda: None)
+        self.translator = ScreenTranslator(self.root, CONFIG, clip_set, self.notify, on_close=lambda: None,
+                                           on_result=self.on_translation)
         threading.Thread(target=self.hotkey_loop, daemon=True).start()
         self.root.after(500, self.poll)
 
+    HOTKEYS = {1: ("translate_hotkey", "translate"), 2: ("fix_hotkey", "fix")}
+
     def hotkey_loop(self):
         """RegisterHotKey delivers WM_HOTKEY to the thread that registered it."""
-        try:
-            mods, vk = parse_hotkey(CONFIG["translate_hotkey"])
-        except ValueError as exc:
-            self.notify(str(exc))
-            return
         user32.RegisterHotKey.argtypes = [wintypes.HWND, ctypes.c_int, wintypes.UINT, wintypes.UINT]
-        if not user32.RegisterHotKey(None, 1, mods, vk):
-            self.notify(f"{CONFIG['translate_hotkey']} is used by another app. "
-                        "Change translate_hotkey in config.json, or use the tray menu.")
+        registered = {}
+        for hotkey_id, (key, command) in self.HOTKEYS.items():
+            if not CONFIG.get(key):
+                continue
+            try:
+                mods, vk = parse_hotkey(CONFIG[key])
+            except ValueError as exc:
+                self.notify(str(exc))
+                continue
+            if user32.RegisterHotKey(None, hotkey_id, mods, vk):
+                registered[hotkey_id] = command
+            else:
+                self.notify(f"{CONFIG[key]} is used by another app. Change {key} in config.json.")
+        if not registered:
             return
         msg = wintypes.MSG()
         while user32.GetMessageW(ctypes.byref(msg), None, 0, 0) > 0:
-            if msg.message == WM_HOTKEY:
-                self.commands.put("translate")
+            if msg.message == WM_HOTKEY and msg.wParam in registered:
+                self.commands.put(registered[msg.wParam])
 
     # -- tray
     def build_tray(self):
@@ -392,7 +534,13 @@ class FloatingButton:
                              checked=lambda item: CONFIG["enabled"], default=True),
             pystray.MenuItem("Start with Windows", toggle_startup,
                              checked=lambda item: is_startup_enabled()),
-            pystray.MenuItem("Tone", pystray.Menu(*[tone_item(t) for t in TONES])),
+            pystray.MenuItem("Tone", pystray.Menu(lambda: [tone_item(t) for t in TONES] + self.app_tone_items())),
+            pystray.MenuItem("Translate to", pystray.Menu(lambda: self.language_items())),
+            pystray.MenuItem("Preview before replacing",
+                             lambda: (save_settings(preview=not CONFIG.get("preview")), self.tray.update_menu()),
+                             checked=lambda item: bool(CONFIG.get("preview"))),
+            pystray.MenuItem("History", pystray.Menu(lambda: self.history_items())),
+            pystray.MenuItem("Usage today", pystray.Menu(lambda: self.usage_items())),
             pystray.MenuItem("Text model", pystray.Menu(lambda: self.model_items("text_model", "text"))),
             pystray.MenuItem("Image model", pystray.Menu(lambda: self.model_items("image_model", "image"))),
             pystray.Menu.SEPARATOR,
@@ -418,6 +566,7 @@ class FloatingButton:
                 if CONFIG.get(key) and CONFIG[key] not in allowed:
                     self.notify(f"{CONFIG[key]} is no longer offered by the server - back to Auto.")
                     save_settings(**{key: None})
+            self.tray.title = self.tray_title()  # "≈N fixes left today" needs the default model
             self.tray.update_menu()
         threading.Thread(target=work, daemon=True).start()
 
@@ -439,8 +588,82 @@ class FloatingButton:
                   pystray.MenuItem("Refresh list", lambda: self.refresh_models())]
         return items
 
+    def app_tone_items(self):
+        """Tone > For <app>: a tone used only in the app of the last text box."""
+        exe = self.last_exe
+        if not exe:
+            return []
+
+        def pick(tone):
+            def do():
+                tones = dict(CONFIG.get("app_tones") or {})
+                if tone:
+                    tones[exe] = tone
+                else:
+                    tones.pop(exe, None)
+                save_settings(app_tones=tones)
+                self.tray.update_menu()
+            return do
+
+        current = (CONFIG.get("app_tones") or {}).get(exe)
+        items = [pystray.MenuItem(f"Same as above ({CONFIG['tone']})", pick(None),
+                                  checked=lambda item: not current, radio=True)]
+        items += [pystray.MenuItem(t.capitalize(), pick(t), checked=lambda item, t=t: current == t, radio=True)
+                  for t in TONES]
+        return [pystray.Menu.SEPARATOR, pystray.MenuItem(f"For {exe}", pystray.Menu(*items))]
+
+    def language_items(self):
+        langs = list(TRANSLATE_LANGUAGES)
+        if CONFIG["translate_to"] not in langs:
+            langs.append(CONFIG["translate_to"])  # a custom one from config.json
+        def pick(lang):  # pystray passes (icon, item) to 2-arg actions: keep actions arg-less
+            return lambda: (save_settings(translate_to=lang), self.tray.update_menu())
+
+        return [pystray.MenuItem(lang, pick(lang), checked=lambda item, l=lang: CONFIG["translate_to"] == l, radio=True)
+                for lang in langs]
+
+    def history_items(self):
+        """Last 10 results (this session only); click one to copy it."""
+        if not self.history:
+            return [pystray.MenuItem("Nothing yet", None, enabled=False)]
+        def copy(text):
+            return lambda: self.commands.put(("copy", text))
+
+        items = []
+        for entry in self.history:
+            one_line = " ".join(entry["text"].split())
+            label = ("✎ " if entry["kind"] == "fix" else "🌐 ") + (one_line[:50] + "…" if len(one_line) > 50 else one_line)
+            items.append(pystray.MenuItem(label, copy(entry["text"])))
+        return items
+
+    # -- usage
+    def on_api_response(self, result):
+        """Every answer from the server (any thread): count it for its model."""
+        if isinstance(result, dict) and result.get("model"):
+            usage.record(result["model"])
+            self.tray.title = self.tray_title()
+            self.tray.update_menu()
+
+    def on_rate_limited(self):
+        usage.note_rate_limited()
+        self.tray.update_menu()
+
+    def usage_items(self):
+        """Usage today: requests from this PC per model, and roughly how many are left."""
+        info = usage.summary(CONFIG.get("daily_limits") or {})
+        items = [pystray.MenuItem(line, None, enabled=False) for line in info["lines"]]
+        if info["limited_at"]:
+            items.append(pystray.MenuItem(f"⚠ Hit the limit at {info['limited_at']}", None, enabled=False))
+        items += [pystray.Menu.SEPARATOR,
+                  pystray.MenuItem(f"Resets at {usage.reset_time_local()} (midnight Pacific)", None, enabled=False),
+                  pystray.MenuItem("Counted on this PC; limits are approximate (daily_limits)", None, enabled=False)]
+        return items
+
     def tray_title(self):
-        return f"Text Fixer - {'On' if CONFIG['enabled'] else 'Off'}"
+        title = f"Text Fixer - {'On' if CONFIG['enabled'] else 'Off'}"
+        model = CONFIG.get("text_model") or (getattr(self, "models", None) or {}).get("text")
+        left = usage.summary(CONFIG.get("daily_limits") or {})["left"].get(model) if model else None
+        return title + (f" · ≈{left} fixes left today" if left is not None else "")
 
     def notify(self, message):
         try:
@@ -451,13 +674,19 @@ class FloatingButton:
     def handle_commands(self):
         while not self.commands.empty():
             cmd = self.commands.get_nowait()
-            if cmd == "toggle":
+            if isinstance(cmd, tuple) and cmd[0] == "copy":
+                clip_set(cmd[1])
+                self.notify("Copied to the clipboard")
+            elif cmd == "toggle":
                 save_settings(enabled=not CONFIG["enabled"])
                 self.tray.icon = make_icon(CONFIG["enabled"])
                 self.tray.title = self.tray_title()
                 self.tray.update_menu()
                 if not CONFIG["enabled"]:
                     self.hide()
+            elif cmd == "fix":
+                if CONFIG["enabled"] and not self.busy and not self.translator.is_open:
+                    self.hotkey_fix()
             elif cmd == "translate":
                 if not self.translator.is_open and not self.busy:
                     self.hide()
@@ -502,7 +731,7 @@ class FloatingButton:
         ctrl = auto.GetFocusedControl()
         if ctrl is None or ctrl.ProcessId == self.pid:
             return  # keep the button where it is while the user reaches for it
-        if ctrl.ControlTypeName not in EDITABLE_TYPES or getattr(ctrl, "IsPassword", False):
+        if not is_editable(ctrl):
             self.hide()
             return
         r = ctrl.BoundingRectangle
@@ -516,13 +745,58 @@ class FloatingButton:
         y = r.top + max(0, (min(r.height(), 120) - self.size) // 2)
         self.target_hwnd = user32.GetForegroundWindow()
         self.edit_hwnd = ctrl.NativeWindowHandle or None
+        self.edit_ctrl = ctrl
+        exe = exe_name(self.target_hwnd)
+        if exe and exe != self.last_exe:
+            self.last_exe = exe
+            self.tray.update_menu()  # the "Tone > For <app>" entry follows the app
         self.show_at(x, y)
 
     # -- the fix
-    def on_click(self):
+    def open_menu(self, menu, event):
+        # The menu takes the focus; remember the text box so a command can hand it back.
+        self.menu_target = (self.target_hwnd, self.edit_hwnd, self.edit_ctrl)
+        menu.tk_popup(event.x_root, event.y_root)
+
+    def run_action(self, action):
+        target, edit_hwnd, ctrl = self.menu_target
+        self.when_focused(target, lambda: self.on_click(action, target, edit_hwnd, ctrl))
+
+    def when_focused(self, target, then, waited=0):
+        """Hand the focus back to the text box's window (the menu / popup took it), wait until a
+        text box there really has it, then run `then`. Without the wait a fast answer could be
+        pasted before the box had the focus back, and the paste went nowhere."""
+        if target and user32.GetForegroundWindow() != target:
+            user32.SetForegroundWindow(target)
+        ready = False
+        try:
+            ctrl = auto.GetFocusedControl()
+            ready = (user32.GetForegroundWindow() == target and ctrl is not None
+                     and ctrl.ProcessId != self.pid and is_editable(ctrl))
+        except Exception:
+            pass
+        if ready or waited >= 20:  # ~1 s at most, then go on as before
+            self.root.after(30, then)
+        else:
+            self.root.after(50, lambda: self.when_focused(target, then, waited + 1))
+
+    def hotkey_fix(self, waited=0):
+        """Ctrl+Alt+F: fix the focused text box (or its selection) like a click on the button."""
+        if modifiers_down() and waited < 40:
+            # Ctrl+A / Ctrl+C sent while Alt is still held would turn into Ctrl+Alt+A / C.
+            self.root.after(50, lambda: self.hotkey_fix(waited + 1))
+            return
+        ctrl = auto.GetFocusedControl()
+        if ctrl is None or ctrl.ProcessId == self.pid or not is_editable(ctrl):
+            self.notify("Put the cursor in a text box first, then press " + CONFIG["fix_hotkey"].title())
+            return
+        self.on_click("fix", user32.GetForegroundWindow(), ctrl.NativeWindowHandle or None, ctrl)
+
+    def on_click(self, action="fix", target=None, edit_hwnd=None, ctrl=None):
         if self.busy:
             return
-        target, edit_hwnd = self.target_hwnd, self.edit_hwnd
+        if not target:
+            target, edit_hwnd, ctrl = self.target_hwnd, self.edit_hwnd, self.edit_ctrl
         if not target or user32.GetForegroundWindow() != target:
             self.flash("✗", "#c4314b")
             return
@@ -531,22 +805,33 @@ class FloatingButton:
         self.root.update_idletasks()
 
         saved_clip = clip_get()
-        seq = user32.GetClipboardSequenceNumber()
-        select_all(edit_hwnd)
-        send_ctrl("C")
-        deadline = time.time() + 1.0
-        while user32.GetClipboardSequenceNumber() == seq and time.time() < deadline:
-            time.sleep(0.02)
-        text = clip_get() if user32.GetClipboardSequenceNumber() != seq else None
+        # A selection -> fix just that part, in place. Otherwise the whole box, as before.
+        text = selected_text(ctrl)
+        whole = text is None
+        if whole:
+            seq = user32.GetClipboardSequenceNumber()
+            select_all(edit_hwnd)
+            send_ctrl("C")
+            deadline = time.time() + 1.0
+            while user32.GetClipboardSequenceNumber() == seq and time.time() < deadline:
+                time.sleep(0.02)
+            text = clip_get() if user32.GetClipboardSequenceNumber() != seq else None
         if not text or not text.strip():
             clip_set(saved_clip)
             self.finish("✗", "#c4314b")
             return
 
+        tone = tone_for(exe_name(target))
+        job = {"target": target, "edit_hwnd": edit_hwnd, "original": text, "saved_clip": saved_clip, "whole": whole}
+
         def work():
             try:
-                fixed = fix_text(text)
-                self.root.after(0, lambda: self.apply(target, edit_hwnd, text, fixed, saved_clip))
+                fixed, model = fix_text(text, action, tone)
+                if not whole:
+                    # Keep the spaces / line breaks around the selection, so the words stay apart.
+                    lead, trail = text[:len(text) - len(text.lstrip())], text[len(text.rstrip()):]
+                    fixed = lead + fixed + trail
+                self.root.after(0, lambda: self.got_result(job, fixed, model))
             except Exception as exc:  # network, auth, refusal
                 print(f"Text Fixer error: {exc}", file=sys.stderr)
                 self.notify(str(exc)[:250])
@@ -554,18 +839,93 @@ class FloatingButton:
 
         threading.Thread(target=work, daemon=True).start()
 
-    def apply(self, target, edit_hwnd, original, fixed, saved_clip):
-        if fixed == original.strip():
+    def on_translation(self, result):
+        text = result.get("full_translation") or "\n".join(b["translation"] for b in result.get("blocks", []))
+        self.remember("translate", text, result.get("model"))
+        self.note_fallback(result.get("model"), CONFIG.get("image_model") or (self.models or {}).get("image"))
+
+    def got_result(self, job, fixed, model):
+        self.remember("fix", fixed.strip(), model)
+        self.note_fallback(model, CONFIG.get("text_model") or (self.models or {}).get("text"))
+        if CONFIG.get("preview") and fixed.strip() != job["original"].strip():
+            self.show_preview(job, fixed)
+        else:
+            self.apply(job, fixed)
+
+    def remember(self, kind, text, model):
+        if text:
+            self.history.appendleft({"kind": kind, "text": text, "model": model})
+            self.tray.update_menu()
+
+    def note_fallback(self, model, expected):
+        """Say so when a backup model answered instead of the one picked / configured."""
+        if model and expected and model != expected:
+            self.notify(f"{expected} was busy - answered by {model}")
+
+    def show_preview(self, job, fixed):
+        """Popup next to the button: Apply pastes, Copy puts it on the clipboard, Cancel drops it."""
+        win = tk.Toplevel(self.root)
+        self.preview_win = win
+        win.overrideredirect(True)
+        win.attributes("-topmost", True)
+        win.configure(bg="#5b5fc7")
+        body = tk.Frame(win, bg="#2b2b3a")
+        body.pack(fill="both", expand=True, padx=1, pady=1)
+        rtl = any("\u0600" <= ch <= "\u06ff" for ch in fixed)
+        text = tk.Text(body, wrap="word", width=60, height=min(12, max(3, fixed.count("\n") + len(fixed) // 60 + 1)),
+                       bg="#2b2b3a", fg="white", insertbackground="white", relief="flat",
+                       font=("Segoe UI", 10), padx=10, pady=8)
+        text.insert("1.0", fixed.strip())
+        if rtl:
+            text.tag_configure("rtl", justify="right")
+            text.tag_add("rtl", "1.0", "end")
+        text.configure(state="disabled")
+        text.pack(fill="both", expand=True)
+        bar = tk.Frame(body, bg="#2b2b3a")
+        bar.pack(fill="x", padx=6, pady=(0, 6))
+        style = dict(bg="#3b3b4f", fg="white", activebackground="#5b5fc7", activeforeground="white",
+                     relief="flat", padx=12, pady=3, font=("Segoe UI", 9), cursor="hand2")
+
+        def close(then):
+            if self.preview_win is win:
+                self.preview_win = None
+            win.destroy()
+            then()
+
+        def do_apply():
+            self.when_focused(job["target"], lambda: self.apply(job, fixed))
+
+        tk.Button(bar, text="Apply", command=lambda: close(do_apply), **style).pack(side="right")
+        tk.Button(bar, text="Copy", command=lambda: close(lambda: (clip_set(fixed.strip()), self.finish("📋", "#c19c00"))),
+                  **style).pack(side="right", padx=4)
+        tk.Button(bar, text="Cancel", command=lambda: close(lambda: (clip_set(job["saved_clip"]), self.finish("✓", "#8a8886"))),
+                  **style).pack(side="right")
+        win.update_idletasks()
+        # Under the button, kept on screen; don't take the focus from the text box.
+        bx, by = self.pos or self.root.winfo_pointerxy()
+        x = max(0, min(bx - win.winfo_width() + self.size,
+                       user32.GetSystemMetrics(78) + user32.GetSystemMetrics(76) - win.winfo_width()))
+        y = by + self.size + 6
+        win.geometry(f"+{x}+{y}")
+        hwnd = user32.GetAncestor(win.winfo_id(), 2) or int(win.wm_frame(), 16)
+        user32.SetWindowLongPtrW(hwnd, GWL_EXSTYLE,
+                                 user32.GetWindowLongPtrW(hwnd, GWL_EXSTYLE) | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW)
+
+    def apply(self, job, fixed):
+        saved_clip = job["saved_clip"]
+        if fixed.strip() == job["original"].strip():
             clip_set(saved_clip)
             self.finish("✓", "#237b4b")
             return
-        if user32.GetForegroundWindow() != target:
+        if user32.GetForegroundWindow() != job["target"]:
             # User moved on: leave the fixed text on the clipboard instead of pasting somewhere else.
-            clip_set(fixed)
+            clip_set(fixed.strip())
             self.finish("📋", "#c19c00")
             return
         clip_set(fixed)
-        select_all(edit_hwnd)
+        if job["whole"]:
+            select_all(job["edit_hwnd"])
+        # else: the selection is still there, so the paste replaces just that part
         send_ctrl("V")
         self.root.after(600, lambda: clip_set(saved_clip))
         self.finish("✓", "#237b4b")
