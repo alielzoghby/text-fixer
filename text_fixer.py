@@ -6,10 +6,12 @@ Tray icon (next to the clock) -> on/off, start with Windows, tone, exit.
 Ctrl+Alt+T (configurable)     -> select any part of the screen and see it translated.
 """
 import ctypes
+import difflib
 import json
 import math
 import os
 import queue
+import re
 import subprocess
 import sys
 import winreg
@@ -17,6 +19,7 @@ import threading
 import time
 from collections import deque
 import tkinter as tk
+from tkinter import ttk
 from ctypes import wintypes
 from pathlib import Path
 
@@ -65,14 +68,24 @@ CONFIG = {
     "app_tones": {},
     # Screenshots are scaled down to this many px on the longest side before upload.
     "image_max_side": 2000,
+    # Words and names never to change (sent to the server as "keep"), e.g. ["Madar", "Nabil"].
+    "glossary": [],
+    # Your own right-click commands: [{"name": "Commit message", "instruction": "Turn it into a git commit message"}]
+    "custom_actions": [],
+    # Language of the notes from "Fix and explain".
+    "explain_language": "Arabic",
     "model": "claude-opus-5-5",
     "effort": "low",
     "button_size": 30,
     "poll_ms": 300,
 }
+# config.json = shared defaults, kept in git. settings.json = your own choices (tray, Settings window),
+# git-ignored, so "Update and restart" (git pull) never clashes with them.
 cfg_file = HERE / "config.json"
-if cfg_file.exists():
-    CONFIG.update(json.loads(cfg_file.read_text(encoding="utf-8")))
+settings_file = HERE / "settings.json"
+for _file in (cfg_file, settings_file):
+    if _file.exists():
+        CONFIG.update(json.loads(_file.read_text(encoding="utf-8")))
 
 TONES = ["professional", "friendly", "casual", "formal"]
 TRANSLATE_LANGUAGES = ["Arabic", "English", "French", "German", "Spanish", "Turkish"]
@@ -86,11 +99,11 @@ QUICK_ACTIONS = [
 
 
 def save_settings(**changes):
-    """Persist tray choices (enabled, tone, models) into config.json, keeping its other keys."""
+    """Persist your choices (tray, Settings window) into settings.json, keeping its other keys."""
     CONFIG.update(changes)
-    data = json.loads(cfg_file.read_text(encoding="utf-8")) if cfg_file.exists() else {}
+    data = json.loads(settings_file.read_text(encoding="utf-8")) if settings_file.exists() else {}
     data.update(changes)
-    cfg_file.write_text(json.dumps(data, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    settings_file.write_text(json.dumps(data, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
 
 
 # ----------------------------------------------------------- start with Windows
@@ -190,6 +203,24 @@ ACTION_NOTES = {
     "arabic": "Instead of English, return it in natural, clear Arabic (simple Modern Standard Arabic); "
               "keep names, numbers, code and technical terms in English.",
 }
+
+NOTES_MARK = "---NOTES---"
+
+
+def split_notes(answer):
+    """'text ---NOTES--- - note ...' -> (text, [notes]) (the server does the same for the API)."""
+    text, mark, rest = answer.partition(NOTES_MARK)
+    if not mark:
+        return answer.strip(), []
+    notes = [re.sub(r"^\s*[-*•]\s*", "", line).strip() for line in rest.splitlines()]
+    return text.strip(), [n for n in notes if n][:5]
+
+
+def glossary():
+    """The glossary as clean words (no quotes / line breaks, which the server refuses)."""
+    words = [str(w).strip() for w in CONFIG.get("glossary") or []]
+    return [w for w in dict.fromkeys(words) if w and len(w) <= 60 and '"' not in w][:100]
+
 
 # ---------------------------------------------------------------- Win32 bits
 user32 = ctypes.WinDLL("user32", use_last_error=True)
@@ -401,6 +432,29 @@ def selection_spot(ctrl):
         return None
 
 
+def migrate_settings():
+    """Once: older versions saved your choices into config.json (tracked in git), which blocks
+    "Update and restart". Move what differs from the committed config.json into settings.json and
+    put config.json back as committed."""
+    if settings_file.exists() or not cfg_file.exists():
+        return
+    changed_in_git, _ = git("diff", "--quiet", "--", "config.json")
+    if changed_in_git:  # exit 0 = config.json is as committed
+        return
+    ok, committed = git("show", "HEAD:config.json")
+    try:
+        base = json.loads(committed) if ok else None
+        local = json.loads(cfg_file.read_text(encoding="utf-8"))
+    except ValueError:
+        return
+    if base is None:
+        return
+    mine = {k: v for k, v in local.items() if k not in base or base[k] != v}
+    if mine:
+        settings_file.write_text(json.dumps(mine, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    git("checkout", "--", "config.json")
+
+
 def git(*args, timeout=60):
     """Run git in the app folder (no console window). Returns (ok, output)."""
     try:
@@ -437,26 +491,53 @@ def select_all(edit_hwnd):
 
 # ------------------------------------------------------------------ Claude
 def fix_text(text, action="fix", tone=None):
-    """Returns (rewritten text, model that answered or None)."""
+    """action: "fix", a built-in quick action, "explain", or {"name", "instruction"} (your own).
+    Returns (rewritten text, model that answered or None, notes - only for "explain")."""
     if CONFIG["provider"] == "api":
         return fix_text_via_api(text, action, tone or CONFIG["tone"])
-    return fix_text_via_claude(text, action), CONFIG["model"]
+    out = fix_text_via_claude(text, action)
+    text_out, notes = split_notes(out) if action == "explain" else (out, [])
+    return text_out, CONFIG["model"], notes
 
 
 def fix_text_via_api(text, action="fix", tone=None):
     payload = {"text": text, "tone": tone or CONFIG["tone"]}
-    if action != "fix":
+    if isinstance(action, dict):
+        payload["instruction"] = action["instruction"]
+    elif action == "explain":
+        payload["explain"] = True
+        payload["explainLanguage"] = CONFIG.get("explain_language") or "English"
+    elif action != "fix":
         payload["action"] = action
+    if glossary():
+        payload["keep"] = glossary()
     if CONFIG.get("text_model"):
         payload["model"] = CONFIG["text_model"]
     data = post_json(CONFIG["api_url"], payload)
     out = (data.get("result") or "").strip()
     if not out:
         raise RuntimeError(f"No 'result' in API response: {data}")
-    return out, data.get("model")
+    return out, data.get("model"), data.get("notes") or []
 
 
 _client = None
+
+
+def claude_system_prompt(action):
+    """SYSTEM_PROMPT plus the quick action, your own instruction, the glossary and explain."""
+    extra = []
+    if isinstance(action, dict):
+        extra.append("Instead of keeping the length and layout, do this to the draft (the user's own "
+                     f"instruction): {action['instruction']}")
+    elif action in ACTION_NOTES:
+        extra.append(ACTION_NOTES[action])
+    if glossary():
+        extra.append("Never change these words or names: " + ", ".join(f'"{w}"' for w in glossary()) + ".")
+    if action == "explain":
+        extra.append(f"After the message write a line with exactly {NOTES_MARK}, then up to 5 short lines in "
+                     f"{CONFIG.get('explain_language') or 'English'}, each starting with \"- \", explaining one "
+                     "mistake you fixed as: wrong -> right: why.")
+    return SYSTEM_PROMPT + "".join("\n\n" + e for e in extra)
 
 
 def fix_text_via_claude(text, action="fix"):
@@ -470,7 +551,7 @@ def fix_text_via_claude(text, action="fix"):
         betas=["server-side-fallback-2026-07-01"],
         fallbacks="default",
         output_config={"effort": CONFIG["effort"]},
-        system=SYSTEM_PROMPT + ("\n\n" + ACTION_NOTES[action] if action in ACTION_NOTES else ""),
+        system=claude_system_prompt(action),
         messages=[{"role": "user", "content": f"<text>\n{text}\n</text>"}],
     )
     if resp.stop_reason == "refusal":
@@ -500,6 +581,71 @@ def is_editable(ctrl):
     return True
 
 
+def custom_actions():
+    """Your own right-click commands from settings: [{"name", "instruction"}], bad entries skipped."""
+    out = []
+    for a in CONFIG.get("custom_actions") or []:
+        if isinstance(a, dict) and str(a.get("name", "")).strip() and str(a.get("instruction", "")).strip():
+            out.append({"name": str(a["name"]).strip()[:40], "instruction": str(a["instruction"]).strip()[:500]})
+    return out
+
+
+def diff_chunks(old, new):
+    """[(text, tag)] showing `new` with what changed from `old`: tag "removed" / "added" / None.
+    A full rewrite (e.g. a translation) is shown as plain new text."""
+    tokens = lambda t: re.findall(r"\s+|\w+|[^\w\s]", t)
+    a, b = tokens(old), tokens(new)
+    matcher = difflib.SequenceMatcher(None, a, b, autojunk=False)
+    if matcher.ratio() < 0.4:
+        return [(new, None)]
+    out = []
+    for op, i1, i2, j1, j2 in matcher.get_opcodes():
+        if op == "equal":
+            out.append(("".join(b[j1:j2]), None))
+            continue
+        removed, added = "".join(a[i1:i2]), "".join(b[j1:j2])
+        if removed.strip():
+            out.append((removed, "removed"))
+            if added.strip():
+                out.append((" ", None))
+        if added:
+            out.append((added, "added" if added.strip() else None))
+    return out
+
+
+def select_in_box(ctrl, text):
+    """Select `text` inside a text box (to replace it). True when found."""
+    if ctrl is None or not text:
+        return False
+    try:
+        pattern = ctrl.GetPattern(auto.PatternId.TextPattern)
+        if pattern is not None:
+            found = pattern.DocumentRange.FindText(text, False, False)
+            if found is None:
+                return False
+            found.Select()
+            return True
+        hwnd = ctrl.NativeWindowHandle
+        value = ctrl.GetPattern(auto.PatternId.ValuePattern)
+        if not hwnd or value is None:
+            return False
+        cls = ctypes.create_unicode_buffer(256)
+        user32.GetClassNameW(hwnd, cls, 256)
+        full = value.Value
+        flat = text.replace("\r\n", "\n")
+        if "RICHEDIT" in cls.value.upper():
+            full, needle = full.replace("\r\n", "\r"), flat.replace("\n", "\r")
+        else:
+            needle = flat.replace("\n", "\r\n")
+        at = full.rfind(needle)
+        if at < 0:
+            return False
+        user32.SendMessageW(hwnd, 0x00B1, at, at + len(needle))  # EM_SETSEL
+        return True
+    except Exception:
+        return False
+
+
 class FloatingButton:
     def __init__(self):
         self.root = tk.Tk()
@@ -523,14 +669,7 @@ class FloatingButton:
         self.edit_hwnd = None
 
         self.label.bind("<Button-1>", lambda e: self.on_click())
-        menu = tk.Menu(self.root, tearoff=0)
-        for label, action in QUICK_ACTIONS:
-            menu.add_command(label=label, command=lambda a=action: self.run_action(a))
-        menu.add_command(label="Translate selection (popup)", command=self.run_translate)
-        menu.add_separator()
-        menu.add_command(label="Turn off", command=lambda: self.commands.put("toggle"))
-        menu.add_command(label="Exit Text Fixer", command=lambda: self.commands.put("exit"))
-        self.label.bind("<Button-3>", lambda e: self.open_menu(menu, e))
+        self.label.bind("<Button-3>", lambda e: self.open_menu(self.build_menu(), e))
         self.hide()
 
         # Tray menu callbacks run on pystray's thread; they hand work to Tk through this queue.
@@ -544,6 +683,8 @@ class FloatingButton:
         self._version = None
         self.edit_ctrl = None  # UI Automation element of the text box (for its selection)
         self.preview_win = None
+        self.settings_win = None
+        self.last_job = None  # the last text pasted, for "Restore original"
         self.tray = self.build_tray()
         threading.Thread(target=self.tray.run, daemon=True).start()
         api_client.on_response = self.on_api_response
@@ -611,6 +752,7 @@ class FloatingButton:
             pystray.MenuItem("Preview before replacing",
                              lambda: (save_settings(preview=not CONFIG.get("preview")), self.tray.update_menu()),
                              checked=lambda item: bool(CONFIG.get("preview"))),
+            pystray.MenuItem("Settings...", lambda: self.commands.put("settings")),
             pystray.MenuItem("History", pystray.Menu(lambda: self.history_items())),
             pystray.MenuItem("Usage today", pystray.Menu(lambda: self.usage_items())),
             pystray.MenuItem("Text model", pystray.Menu(lambda: self.model_items("text_model", "text"))),
@@ -776,6 +918,125 @@ class FloatingButton:
         self.tray.stop()
         self.root.destroy()
 
+    # -- settings window
+    def open_settings(self):
+        """Settings: tone, languages, hotkeys, button size, preview, glossary and your own commands.
+        Saved to settings.json; new hotkeys / button size need a restart, which happens on Save."""
+        if self.settings_win is not None and self.settings_win.winfo_exists():
+            self.settings_win.deiconify()
+            self.settings_win.lift()
+            self.settings_win.focus_force()
+            return
+        win = tk.Toplevel(self.root)
+        self.settings_win = win
+        win.title("Text Fixer settings")
+        win.attributes("-topmost", True)
+        win.resizable(False, False)
+        try:
+            win.iconbitmap(str(HERE / "text_fixer.ico"))
+        except tk.TclError:
+            pass
+        frame = ttk.Frame(win, padding=14)
+        frame.pack(fill="both", expand=True)
+        row = 0
+
+        def label(text, hint=None):
+            nonlocal row
+            ttk.Label(frame, text=text).grid(row=row, column=0, sticky="nw", pady=4, padx=(0, 10))
+            if hint:
+                ttk.Label(frame, text=hint, foreground="#777").grid(row=row + 1, column=0, sticky="nw")
+
+        def field(text, widget, hint=None):
+            nonlocal row
+            label(text, hint)
+            widget.grid(row=row, column=1, sticky="we", pady=4, rowspan=2 if hint else 1)
+            row += 2 if hint else 1
+            return widget
+
+        tone = tk.StringVar(value=CONFIG["tone"])
+        field("Tone", ttk.Combobox(frame, textvariable=tone, values=TONES, state="readonly", width=40))
+        translate_to = tk.StringVar(value=CONFIG["translate_to"])
+        field("Translate to", ttk.Combobox(frame, textvariable=translate_to, values=TRANSLATE_LANGUAGES, width=40))
+        explain_in = tk.StringVar(value=CONFIG.get("explain_language") or "Arabic")
+        field("Explain mistakes in", ttk.Combobox(frame, textvariable=explain_in, values=["Arabic", "English"], width=40))
+        hotkeys = {}
+        for key, name in (("fix_hotkey", "Fix hotkey"), ("translate_hotkey", "Translate screen hotkey"),
+                          ("translate_text_hotkey", "Translate selection hotkey")):
+            hotkeys[key] = tk.StringVar(value=CONFIG.get(key) or "")
+            field(name, ttk.Entry(frame, textvariable=hotkeys[key], width=42))
+        size = tk.IntVar(value=CONFIG["button_size"])
+        field("Button size (px)", ttk.Spinbox(frame, from_=20, to=60, textvariable=size, width=8))
+        preview = tk.BooleanVar(value=bool(CONFIG.get("preview")))
+        field("", ttk.Checkbutton(frame, text="Preview before replacing", variable=preview))
+        words = field("Glossary", tk.Text(frame, width=42, height=5, font=("Segoe UI", 9)),
+                      "Never changed.\nOne word or name\nper line.")
+        words.insert("1.0", "\n".join(glossary()))
+        mine = field("My commands", tk.Text(frame, width=42, height=5, font=("Segoe UI", 9)),
+                     "Right-click menu.\nOne per line:\nName: instruction")
+        mine.insert("1.0", "\n".join(f"{a['name']}: {a['instruction']}" for a in custom_actions()))
+        error = ttk.Label(frame, text="", foreground="#c4314b", wraplength=420)
+        error.grid(row=row, column=0, columnspan=2, sticky="w")
+        row += 1
+
+        def save():
+            changes = {"tone": tone.get(), "translate_to": translate_to.get().strip() or "Arabic",
+                       "explain_language": explain_in.get().strip() or "Arabic", "preview": preview.get()}
+            for key, var in hotkeys.items():
+                spec = var.get().strip().lower()
+                if spec:
+                    try:
+                        parse_hotkey(spec)
+                    except ValueError as exc:
+                        error.config(text=str(exc))
+                        return
+                changes[key] = spec
+            try:
+                changes["button_size"] = max(20, min(60, int(size.get())))
+            except (tk.TclError, ValueError):
+                error.config(text="Button size must be a number between 20 and 60")
+                return
+            for lang in (changes["translate_to"], changes["explain_language"]):
+                if not re.fullmatch(r"[^\W\d_][\w ()-]{1,39}", lang):
+                    error.config(text=f"'{lang}' is not a language name")
+                    return
+            glossary_words = [w.strip() for w in words.get("1.0", "end").splitlines() if w.strip()]
+            bad = [w for w in glossary_words if len(w) > 60 or '"' in w]
+            if bad:
+                error.config(text=f"Glossary: '{bad[0][:30]}' is too long or has a quote")
+                return
+            changes["glossary"] = list(dict.fromkeys(glossary_words))[:100]
+            actions = []
+            for line in mine.get("1.0", "end").splitlines():
+                if not line.strip():
+                    continue
+                name, sep, instruction = line.partition(":")
+                if not sep or not name.strip() or not instruction.strip():
+                    error.config(text=f"My commands: write each one as  Name: instruction  ('{line[:30]}')")
+                    return
+                actions.append({"name": name.strip()[:40], "instruction": instruction.strip()[:500]})
+            changes["custom_actions"] = actions
+            restart = any(changes[k] != (CONFIG.get(k) or "") for k in hotkeys) or \
+                changes["button_size"] != CONFIG["button_size"]
+            save_settings(**changes)
+            self.tray.update_menu()
+            win.destroy()
+            if restart:
+                self.notify("Settings saved - restarting to apply the new hotkeys / button size")
+                self.commands.put("restart")
+            else:
+                self.notify("Settings saved")
+
+        bar = ttk.Frame(frame)
+        bar.grid(row=row, column=0, columnspan=2, sticky="e", pady=(10, 0))
+        ttk.Button(bar, text="Cancel", command=win.destroy).pack(side="right")
+        ttk.Button(bar, text="Save", command=save).pack(side="right", padx=6)
+        win.bind("<Escape>", lambda e: win.destroy())
+        win.update_idletasks()
+        x = (user32.GetSystemMetrics(0) - win.winfo_width()) // 2
+        y = (user32.GetSystemMetrics(1) - win.winfo_height()) // 3
+        win.geometry(f"+{x}+{y}")
+        win.focus_force()
+
     # -- translate the selection
     def translate_text_url(self):
         return CONFIG.get("translate_text_url") or CONFIG["api_url"].rsplit("/", 1)[0] + "/translate-text"
@@ -812,6 +1073,8 @@ class FloatingButton:
 
         def work():
             payload = {"text": text, "targetLanguage": language}
+            if glossary():
+                payload["keep"] = glossary()
             if CONFIG.get("text_model"):
                 payload["model"] = CONFIG["text_model"]
             try:
@@ -919,6 +1182,8 @@ class FloatingButton:
             elif cmd == "translate_text":
                 if CONFIG["enabled"] and not self.translator.is_open:
                     self.translate_selection()
+            elif cmd == "settings":
+                self.open_settings()
             elif cmd == "update":
                 self.update_and_restart()
             elif cmd == "restart":
@@ -1005,6 +1270,27 @@ class FloatingButton:
         self.menu_target = (self.target_hwnd, self.edit_hwnd, self.edit_ctrl)
         menu.tk_popup(event.x_root, event.y_root)
 
+    def build_menu(self):
+        """Right-click menu, built on each open so your own commands and "Restore original" stay current."""
+        menu = tk.Menu(self.root, tearoff=0)
+        for label, action in QUICK_ACTIONS:
+            menu.add_command(label=label, command=lambda a=action: self.run_action(a))
+        mine = custom_actions()
+        if mine:
+            menu.add_separator()
+            for action in mine:
+                menu.add_command(label=action["name"], command=lambda a=action: self.run_action(a))
+        menu.add_separator()
+        menu.add_command(label="Fix and explain", command=lambda: self.run_action("explain"))
+        menu.add_command(label="Translate selection (popup)", command=self.run_translate)
+        menu.add_command(label="Restore original", command=self.run_restore,
+                         state="normal" if self.last_job else "disabled")
+        menu.add_separator()
+        menu.add_command(label="Settings...", command=lambda: self.commands.put("settings"))
+        menu.add_command(label="Turn off", command=lambda: self.commands.put("toggle"))
+        menu.add_command(label="Exit Text Fixer", command=lambda: self.commands.put("exit"))
+        return menu
+
     def run_action(self, action):
         target, edit_hwnd, ctrl = self.menu_target
         self.when_focused(target, lambda: self.on_click(action, target, edit_hwnd, ctrl))
@@ -1073,16 +1359,17 @@ class FloatingButton:
             return
 
         tone = tone_for(exe_name(target))
-        job = {"target": target, "edit_hwnd": edit_hwnd, "original": text, "saved_clip": saved_clip, "whole": whole}
+        job = {"target": target, "edit_hwnd": edit_hwnd, "ctrl": ctrl, "original": text, "saved_clip": saved_clip,
+               "whole": whole, "explain": action == "explain"}
 
         def work():
             try:
-                fixed, model = fix_text(text, action, tone)
+                fixed, model, notes = fix_text(text, action, tone)
                 if not whole:
                     # Keep the spaces / line breaks around the selection, so the words stay apart.
                     lead, trail = text[:len(text) - len(text.lstrip())], text[len(text.rstrip()):]
                     fixed = lead + fixed + trail
-                self.root.after(0, lambda: self.got_result(job, fixed, model))
+                self.root.after(0, lambda: self.got_result(job, fixed, model, notes))
             except Exception as exc:  # network, auth, refusal
                 print(f"Text Fixer error: {exc}", file=sys.stderr)
                 self.notify(str(exc)[:250])
@@ -1095,10 +1382,12 @@ class FloatingButton:
         self.remember("translate", text, result.get("model"))
         self.note_fallback(result.get("model"), CONFIG.get("image_model") or (self.models or {}).get("image"))
 
-    def got_result(self, job, fixed, model):
+    def got_result(self, job, fixed, model, notes=()):
         self.remember("fix", fixed.strip(), model)
         self.note_fallback(model, CONFIG.get("text_model") or (self.models or {}).get("text"))
-        if CONFIG.get("preview") and fixed.strip() != job["original"].strip():
+        if job["explain"]:
+            self.show_preview(job, fixed, notes or ["Nothing to fix."])
+        elif CONFIG.get("preview") and fixed.strip() != job["original"].strip():
             self.show_preview(job, fixed)
         else:
             self.apply(job, fixed)
@@ -1113,8 +1402,10 @@ class FloatingButton:
         if model and expected and model != expected:
             self.notify(f"{expected} was busy - answered by {model}")
 
-    def show_preview(self, job, fixed):
-        """Popup next to the button: Apply pastes, Copy puts it on the clipboard, Cancel drops it."""
+    def show_preview(self, job, fixed, notes=()):
+        """Popup next to the button: Apply pastes, Copy puts it on the clipboard, Cancel drops it.
+        What changed is highlighted (removed words struck out in red, new ones in green); "Fix and
+        explain" adds its notes underneath."""
         win = tk.Toplevel(self.root)
         self.preview_win = win
         win.overrideredirect(True)
@@ -1126,12 +1417,20 @@ class FloatingButton:
         text = tk.Text(body, wrap="word", width=60, height=min(12, max(3, fixed.count("\n") + len(fixed) // 60 + 1)),
                        bg="#2b2b3a", fg="white", insertbackground="white", relief="flat",
                        font=("Segoe UI", 10), padx=10, pady=8)
-        text.insert("1.0", fixed.strip())
+        text.tag_configure("added", background="#1f5130")
+        text.tag_configure("removed", foreground="#ff8a8a", overstrike=True)
+        for chunk, tag in diff_chunks(job["original"].strip(), fixed.strip()):
+            text.insert("end", chunk, tag or ())
         if rtl:
             text.tag_configure("rtl", justify="right")
             text.tag_add("rtl", "1.0", "end")
         text.configure(state="disabled")
         text.pack(fill="both", expand=True)
+        if notes:
+            note_rtl = any("\u0600" <= ch <= "\u06ff" for ch in "".join(notes))
+            tk.Label(body, text="\n".join("• " + n for n in notes), bg="#23232f", fg="#d6d6e6",
+                     font=("Segoe UI", 9), justify="right" if note_rtl else "left",
+                     anchor="e" if note_rtl else "w", wraplength=480, padx=10, pady=6).pack(fill="x")
         bar = tk.Frame(body, bg="#2b2b3a")
         bar.pack(fill="x", padx=6, pady=(0, 6))
         style = dict(bg="#3b3b4f", fg="white", activebackground="#5b5fc7", activeforeground="white",
@@ -1179,7 +1478,32 @@ class FloatingButton:
         # else: the selection is still there, so the paste replaces just that part
         send_ctrl("V")
         self.root.after(600, lambda: clip_set(saved_clip))
+        self.last_job = dict(job, fixed=fixed)
         self.finish("✓", "#237b4b")
+
+    # -- restore original
+    def run_restore(self):
+        job = self.last_job
+        if job:
+            self.when_focused(job["target"], lambda: self.restore_original(job))
+
+    def restore_original(self, job):
+        """Put back the text from before the last fix: the whole box, or find the fixed part and
+        replace it. When it can't be found (box changed, other app), the original goes on the clipboard."""
+        original, fixed = job["original"].strip(), job["fixed"].strip()
+        saved = clip_get()
+        found = user32.GetForegroundWindow() == job["target"] and (job["whole"] or select_in_box(job["ctrl"], fixed))
+        if not found:
+            clip_set(original)
+            self.notify("Couldn't find the fixed text - the original is on the clipboard, paste it with Ctrl+V")
+            return
+        if job["whole"]:
+            select_all(job["edit_hwnd"])
+        clip_set(job["original"] if job["whole"] else original)
+        send_ctrl("V")
+        self.root.after(600, lambda: clip_set(saved))
+        self.last_job = None
+        self.flash("↶", "#237b4b")
 
     def finish(self, symbol, color):
         self.busy = False
@@ -1208,4 +1532,5 @@ if __name__ == "__main__":
             pass
     if already_running():
         sys.exit(0)
+    migrate_settings()
     FloatingButton().run()
