@@ -74,6 +74,10 @@ CONFIG = {
     "custom_actions": [],
     # Language of the notes from "Fix and explain".
     "explain_language": "Arabic",
+    # "Fix and explain" uses a stronger model than the everyday fix (it's used now and then;
+    # gemini-3.8-flash allows ~20 a day on the free tier). None = same as text_model.
+    "explain_model": "gemini-3.8-flash",
+    "explain_hotkey": "ctrl+alt+e",
     "model": "claude-opus-5-5",
     "effort": "low",
     "button_size": 30,
@@ -214,6 +218,11 @@ def split_notes(answer):
         return answer.strip(), []
     notes = [re.sub(r"^\s*[-*•]\s*", "", line).strip() for line in rest.splitlines()]
     return text.strip(), [n for n in notes if n][:5]
+
+
+def explain_model():
+    """Model for "Fix and explain": explain_model, else the everyday text_model (None = server default)."""
+    return CONFIG.get("explain_model") or CONFIG.get("text_model")
 
 
 def glossary():
@@ -511,8 +520,9 @@ def fix_text_via_api(text, action="fix", tone=None):
         payload["action"] = action
     if glossary():
         payload["keep"] = glossary()
-    if CONFIG.get("text_model"):
-        payload["model"] = CONFIG["text_model"]
+    model = explain_model() if action == "explain" else CONFIG.get("text_model")
+    if model:
+        payload["model"] = model
     data = post_json(CONFIG["api_url"], payload)
     out = (data.get("result") or "").strip()
     if not out:
@@ -697,7 +707,7 @@ class FloatingButton:
         self.root.after(500, self.poll)
 
     HOTKEYS = {1: ("translate_hotkey", "translate"), 2: ("fix_hotkey", "fix"),
-               3: ("translate_text_hotkey", "translate_text")}
+               3: ("translate_text_hotkey", "translate_text"), 4: ("explain_hotkey", "explain")}
 
     def hotkey_loop(self):
         """RegisterHotKey delivers WM_HOTKEY to the thread that registered it."""
@@ -757,6 +767,8 @@ class FloatingButton:
             pystray.MenuItem("Usage today", pystray.Menu(lambda: self.usage_items())),
             pystray.MenuItem("Text model", pystray.Menu(lambda: self.model_items("text_model", "text"))),
             pystray.MenuItem("Image model", pystray.Menu(lambda: self.model_items("image_model", "image"))),
+            pystray.MenuItem("Explain model", pystray.Menu(lambda: self.model_items(
+                "explain_model", "text", auto_label="Same as Text model"))),
             pystray.Menu.SEPARATOR,
             pystray.MenuItem(lambda item: self.version_label(), None, enabled=False),
             pystray.MenuItem(lambda item: self.update_label(), lambda: self.commands.put("update"),
@@ -781,7 +793,7 @@ class FloatingButton:
                     self.notify(f"Couldn't load the model list: {exc}"[:250])
                 return
             allowed = self.models.get("allowed") or []
-            for key in ("text_model", "image_model"):
+            for key in ("text_model", "image_model", "explain_model"):
                 if CONFIG.get(key) and CONFIG[key] not in allowed:
                     self.notify(f"{CONFIG[key]} is no longer offered by the server - back to Auto.")
                     save_settings(**{key: None})
@@ -789,13 +801,14 @@ class FloatingButton:
             self.tray.update_menu()
         threading.Thread(target=work, daemon=True).start()
 
-    def model_items(self, key, kind):
-        """Radio items for the "Text model" / "Image model" submenus."""
+    def model_items(self, key, kind, auto_label=None):
+        """Radio items for the "Text model" / "Image model" / "Explain model" submenus."""
         def pick(model):
             return lambda: (save_settings(**{key: model}), self.tray.update_menu())
 
         default = (self.models or {}).get(kind)
-        items = [pystray.MenuItem(f"Auto ({default})" if default else "Auto (server default)", pick(None),
+        label = auto_label or (f"Auto ({default})" if default else "Auto (server default)")
+        items = [pystray.MenuItem(label, pick(None),
                                   checked=lambda item: not CONFIG.get(key), radio=True)]
         choices = list((self.models or {}).get("allowed") or [])
         if CONFIG.get(key) and CONFIG[key] not in choices:
@@ -961,7 +974,8 @@ class FloatingButton:
         field("Explain mistakes in", ttk.Combobox(frame, textvariable=explain_in, values=["Arabic", "English"], width=40))
         hotkeys = {}
         for key, name in (("fix_hotkey", "Fix hotkey"), ("translate_hotkey", "Translate screen hotkey"),
-                          ("translate_text_hotkey", "Translate selection hotkey")):
+                          ("translate_text_hotkey", "Translate selection hotkey"),
+                          ("explain_hotkey", "Fix and explain hotkey")):
             hotkeys[key] = tk.StringVar(value=CONFIG.get(key) or "")
             field(name, ttk.Entry(frame, textvariable=hotkeys[key], width=42))
         size = tk.IntVar(value=CONFIG["button_size"])
@@ -1176,9 +1190,9 @@ class FloatingButton:
                 self.tray.update_menu()
                 if not CONFIG["enabled"]:
                     self.hide()
-            elif cmd == "fix":
+            elif cmd in ("fix", "explain"):
                 if CONFIG["enabled"] and not self.busy and not self.translator.is_open:
-                    self.hotkey_fix()
+                    self.hotkey_fix(action=cmd)
             elif cmd == "translate_text":
                 if CONFIG["enabled"] and not self.translator.is_open:
                     self.translate_selection()
@@ -1281,7 +1295,8 @@ class FloatingButton:
             for action in mine:
                 menu.add_command(label=action["name"], command=lambda a=action: self.run_action(a))
         menu.add_separator()
-        menu.add_command(label="Fix and explain", command=lambda: self.run_action("explain"))
+        menu.add_command(label="Fix and explain", command=lambda: self.run_action("explain"),
+                         accelerator=(CONFIG.get("explain_hotkey") or "").title())
         menu.add_command(label="Translate selection (popup)", command=self.run_translate)
         menu.add_command(label="Restore original", command=self.run_restore,
                          state="normal" if self.last_job else "disabled")
@@ -1317,17 +1332,19 @@ class FloatingButton:
         else:
             self.root.after(50, lambda: self.when_focused(target, then, waited + 1))
 
-    def hotkey_fix(self, waited=0):
-        """Ctrl+Alt+F: fix the focused text box (or its selection) like a click on the button."""
+    def hotkey_fix(self, waited=0, action="fix"):
+        """Ctrl+Alt+F: fix the focused text box (or its selection) like a click on the button.
+        Ctrl+Alt+E: the same with action "explain" (Fix and explain)."""
         if modifiers_down() and waited < 40:
             # Ctrl+A / Ctrl+C sent while Alt is still held would turn into Ctrl+Alt+A / C.
-            self.root.after(50, lambda: self.hotkey_fix(waited + 1))
+            self.root.after(50, lambda: self.hotkey_fix(waited + 1, action))
             return
         ctrl = auto.GetFocusedControl()
         if ctrl is None or ctrl.ProcessId == self.pid or not is_editable(ctrl):
-            self.notify("Put the cursor in a text box first, then press " + CONFIG["fix_hotkey"].title())
+            key = CONFIG["explain_hotkey" if action == "explain" else "fix_hotkey"] or ""
+            self.notify("Put the cursor in a text box first, then press " + key.title())
             return
-        self.on_click("fix", user32.GetForegroundWindow(), ctrl.NativeWindowHandle or None, ctrl)
+        self.on_click(action, user32.GetForegroundWindow(), ctrl.NativeWindowHandle or None, ctrl)
 
     def on_click(self, action="fix", target=None, edit_hwnd=None, ctrl=None):
         if self.busy:
@@ -1384,7 +1401,8 @@ class FloatingButton:
 
     def got_result(self, job, fixed, model, notes=()):
         self.remember("fix", fixed.strip(), model)
-        self.note_fallback(model, CONFIG.get("text_model") or (self.models or {}).get("text"))
+        expected = explain_model() if job["explain"] else CONFIG.get("text_model")
+        self.note_fallback(model, expected or (self.models or {}).get("text"))
         if job["explain"]:
             self.show_preview(job, fixed, notes or ["Nothing to fix."])
         elif CONFIG.get("preview") and fixed.strip() != job["original"].strip():
