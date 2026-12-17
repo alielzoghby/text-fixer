@@ -1,9 +1,11 @@
 """POST JSON to the ai-text server, with one retry for quick transient failures."""
 import json
+import os
 import socket
 import time
 import urllib.error
 import urllib.request
+from pathlib import Path
 
 # The server already retries Gemini and switches models for up to ~55s, so wait a bit longer than that.
 DEFAULT_TIMEOUT = 75
@@ -17,8 +19,33 @@ class ApiError(RuntimeError):
     pass
 
 
+def _api_key():
+    """TEXT_FIXER_API_KEY from the environment or from .env next to this file (git-ignored).
+    It must match API_SECRET on the server."""
+    key = os.environ.get("TEXT_FIXER_API_KEY", "").strip()
+    env_file = Path(__file__).resolve().parent / ".env"
+    if not key and env_file.exists():
+        for line in env_file.read_text(encoding="utf-8").splitlines():
+            name, sep, value = line.partition("=")
+            if sep and name.strip() == "TEXT_FIXER_API_KEY":
+                key = value.strip().strip('"').strip("'")
+    return key
+
+
+API_KEY = _api_key()
+
+
+def _headers(extra=None):
+    headers = dict(extra or {})
+    if API_KEY:
+        headers["X-API-Key"] = API_KEY
+    return headers
+
+
 def _message(exc):
     """The server's {"message": ...}, or a short fallback."""
+    if exc.code == 401:
+        return "The server refused the API key: set TEXT_FIXER_API_KEY in .env to the server's API_SECRET"
     try:
         body = json.loads(exc.read().decode("utf-8", "replace"))
         if isinstance(body, dict) and body.get("message"):
@@ -33,7 +60,7 @@ def _message(exc):
 def get_json(url, timeout=15):
     """GET a small JSON document (no retry: callers can simply ask again)."""
     try:
-        with urllib.request.urlopen(url, timeout=timeout) as resp:
+        with urllib.request.urlopen(urllib.request.Request(url, headers=_headers()), timeout=timeout) as resp:
             return json.loads(resp.read().decode("utf-8"))
     except urllib.error.HTTPError as exc:
         raise ApiError(f"{_message(exc)} ({exc.code})") from exc
@@ -48,7 +75,7 @@ def post_json(url, payload, timeout=DEFAULT_TIMEOUT):
     for attempt in (1, 2):
         started = time.monotonic()
         req = urllib.request.Request(url, data=body, method="POST",
-                                     headers={"Content-Type": "application/json"})
+                                     headers=_headers({"Content-Type": "application/json"}))
         try:
             with urllib.request.urlopen(req, timeout=timeout) as resp:
                 return json.loads(resp.read().decode("utf-8"))
