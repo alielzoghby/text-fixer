@@ -5,3 +5,5 @@ __pycache__/
 .env
 # Per-day request counts (usage.py)
 usage.json
+# Your own settings (tray, Settings window); config.json holds the shared defaults
+settings.json

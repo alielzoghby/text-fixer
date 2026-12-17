@@ -87,9 +87,10 @@ def post_json(url, payload, timeout=DEFAULT_TIMEOUT):
                 on_response(result)
             return result
         except urllib.error.HTTPError as exc:
-            if exc.code == 429 and on_rate_limited:
-                on_rate_limited()
-            retry = exc.code in RETRY_STATUS
+            server_limit = exc.code == 429 and (exc.headers.get("X-RateLimit-Scope") or "") == "server"
+            if exc.code == 429 and on_rate_limited and not server_limit:
+                on_rate_limited()  # Gemini's daily quota (the server's own per-minute cap is not)
+            retry = exc.code in RETRY_STATUS and not server_limit
             error = ApiError(f"{_message(exc)} ({exc.code})")
         except (socket.timeout, TimeoutError):
             retry = False  # already waited the full timeout
