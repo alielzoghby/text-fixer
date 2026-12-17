@@ -47,6 +47,14 @@
 - حدد أي نص في أي حتة (صفحة ويب، شات، PDF، خانة كتابة) ودوس **Ctrl+Alt+Y** (أو من الـ tray ← Translate selection).
 - الترجمة بتظهر في popup جنب الماوس، بلغة **Translate to**، وفيه **Copy** و**Close**. النص الأصلي مش بيتغير، والـ clipboard بتاعك بيرجع زي ما كان.
 
+## اقترح رد (Ctrl+Alt+R) ولخّص (Ctrl+Alt+S)
+- حدد رسالة جاتلك (شات، إيميل، صفحة) ودوس **Ctrl+Alt+R** (أو من الـ tray ← Suggest a reply): بيطلعلك مسودة رد بالإنجليزي (تتغير من Settings ← **Replies in**)، بالـ Tone بتاع البرنامج اللي انت فيه.
+  - اكتب في الخانة اللي تحت اللي عاوز تقوله (مثلاً "yes, after lunch") ودوس Enter أو **Regenerate**، وهيكتب الرد على أساسه.
+  - الموديل مش بيألّف مواعيد أو أرقام: بيحط مكانها `[...]` تكملها انت.
+  - **Copy** بيحط الرد في الـ clipboard، وبعدين تلصقه في الشات بـ Ctrl+V.
+- حدد thread أو إيميل طويل ودوس **Ctrl+Alt+S** (أو من الـ tray ← Summarize selection): ملخص في نقط بالعربي (يتغير من Settings ← **Summaries in**): الفكرة الأساسية، والقرارات، والمطلوب من مين، والأسئلة المفتوحة. لحد ١٢٠٠٠ حرف.
+- النص الأصلي مش بيتغير، والـ clipboard بتاعك بيرجع زي ما كان. النتايج بتظهر في **History** كمان.
+
 ## ألوان الزرار
 ✨ جاهز · … بيصلّح · ✓ اتبدل · ✗ فشل (مفيش نص / مفيش نت / المفتاح غلط) · 📋 غيّرت الشباك قبل ما يخلص، فالنص الصح في الـ clipboard.
 
@@ -59,6 +67,7 @@
 - `text_model` / `image_model`: الموديل المختار (`null` = Auto). `models_url` اختياري (الافتراضي جنب `api_url`).
 - `fix_hotkey` (الافتراضي `ctrl+alt+f`، و`""` يقفله) · `translate_text_hotkey` (الافتراضي `ctrl+alt+y`) · `daily_limits` (مثلاً `{"gemini-3.5-flash-lite": 500}`).
 - `glossary` (مثلاً `["Madar", "Nabil"]`) · `custom_actions` (مثلاً `[{"name": "Commit", "instruction": "Turn it into a git commit message"}]`) · `explain_language` (الافتراضي `Arabic`) · `explain_model` (الافتراضي `gemini-3.8-flash`، و`null` = نفس `text_model`) · `explain_hotkey` (الافتراضي `ctrl+alt+e`).
+- `reply_hotkey` (الافتراضي `ctrl+alt+r`) · `summary_hotkey` (الافتراضي `ctrl+alt+s`) · `reply_language` (الافتراضي `English`) · `summary_language` (الافتراضي `Arabic`).
 - `preview` (`true`/`false`) · `app_tones` (مثلاً `{"ms-teams.exe": "friendly"}`) · `image_max_side` (أكبر طول للصورة قبل ما تتبعت، الافتراضي `2000`).
 - `model` / `effort`: بيستخدموا بس مع `claude`.
 
